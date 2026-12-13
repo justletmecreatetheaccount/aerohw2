@@ -1,5 +1,7 @@
+import matplotlib.pyplot as plt
 import numpy as np
 
+### ALL Plotting and pdf data extraction is AI (Mistral)
 # Atmosphere (standard day)
 rho = 1.225          # kg/m^3
 g = 9.81             # m/s^2 (standard gravity, if needed)
@@ -141,11 +143,52 @@ def drag_coeff(alpha, part="wing"):
     else:
         raise ValueError(f"Check part: {part} isn't \"tail\", \"wing\" or \"nacelle\". ")
 
-    cd = Cd_0 + k * (lift_slope * alpha) ** 2 * np.cos(2) + (CDmax - Cd_0) * (1 - np.cos(alpha)) ** 2
+    cd = Cd_0 + k * (lift_slope * alpha) ** 2 * np.cos(alpha) + (CDmax - Cd_0) * (1 - np.cos(alpha)) ** 2
 
     return cd
 
 
+def sweep(func, alpha_deg, part):
+    """Evaluate a scalar coefficient function over a range of angles in degrees."""
+    return np.array([func(np.radians(a), part) for a in alpha_deg])
+
+def plot_lift():
+    fig, ax = plt.subplots(figsize=(8, 5))
+    a_wb = np.arange(-30, 91, 0.5)    # wing-body: linear to deep stall
+    a_t  = np.arange(-90, 91, 0.5)    # tail: full range to show odd symmetry
+    ax.plot(a_wb, sweep(lift_coefficient, a_wb, "wing"), label="wing-body")
+    ax.plot(a_t,  sweep(lift_coefficient, a_t, "tail"), label="tail")
+    for a in (a1_wb, a3_wb):
+        ax.axvline(np.degrees(a), ls="--", c="blue", lw=0.8)
+    for a in (a1_t, a3_t):
+        ax.axvline(np.degrees(a), ls="--", c="red", lw=0.8)
+    ax.set_xlabel("angle of attack [deg]")
+    ax.set_ylabel(r"$C_L$")
+    ax.legend()
+    ax.grid(True)
+    return fig
+
+def plot_drag():
+    fig, ax = plt.subplots(figsize=(8, 5))
+    a_wb = np.arange(-30, 91, 0.5)
+    a_t  = np.arange(-90, 91, 0.5)
+    a_n  = np.arange(-90, 91, 0.5)
+    ax.plot(a_wb, sweep(drag_coeff, a_wb, "wing"),    label="wing-body")
+    ax.plot(a_t,  sweep(drag_coeff, a_t, "tail"),     label="tail")
+    ax.plot(a_n,  sweep(drag_coeff, a_n, "nacelle"),  label="nacelle")
+    ax.axhline(CDmax, ls="--", c="gray", lw=0.8, label=r"$C_{D,max}$")
+    ax.set_xlabel("angle of attack [deg]")
+    ax.set_ylabel(r"$C_D$")
+    ax.legend()
+    ax.grid(True)
+    return fig
+
 
 def main() -> None:
     print("Hello from aero!")
+    # calls
+    fig1 = plot_lift()
+    # fig1.savefig("cl_polars.png", dpi=150)
+    fig2 = plot_drag()
+    # fig2.savefig("cd_polars.png", dpi=150)
+    plt.show()
