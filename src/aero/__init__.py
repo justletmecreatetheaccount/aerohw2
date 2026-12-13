@@ -92,7 +92,7 @@ def lift_coefficient(alpha, part="wing"):
         alpha_3 = a3_wb
         invert = 1
 
-    if part == "tail":
+    elif part == "tail":
         Cl_0 = CLt0
         lift_slope = CLa_t
         alpha_1 = a1_t
@@ -106,8 +106,7 @@ def lift_coefficient(alpha, part="wing"):
             invert = -1
 
     else:
-        print(f"Check part: {part} isn't \"tail\" or \"wing\". ")
-        return -69.0
+        raise ValueError(f"Check part: {part} isn't \"tail\" or \"wing\". ")
 
     alpha_b = (alpha - alpha_3)/(np.pi/2 - alpha_3)
 
@@ -128,22 +127,19 @@ def lift_coefficient(alpha, part="wing"):
 
 def drag_coeff(alpha, part="wing"):
     if part == "wing":
-        AR = ARwb
         Cd_0 = CDwb0
         e = ewb
+        k = kwb
         lift_slope = CLa_wb
     elif part == "tail":
-        AR = ARt
         Cd_0 = CDt0
         e = et
+        k = kt
         lift_slope = CLa_t
     elif part == "nacelle":
         return CDn0 + CDn1 * (1 - np.cos(alpha)) ** 2 
     else:
-        print(f"Check part: {part} isn't \"tail\", \"wing\" or \"nacelle\". ")
-        return -69.0
-
-    k = 1 / (np.pi * e * AR)
+        raise ValueError(f"Check part: {part} isn't \"tail\", \"wing\" or \"nacelle\". ")
 
     cd = Cd_0 + k * (lift_slope * alpha) ** 2 * np.cos(2) + (CDmax - Cd_0) * (1 - np.cos(alpha)) ** 2
 
