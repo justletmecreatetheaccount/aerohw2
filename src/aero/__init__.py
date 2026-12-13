@@ -154,8 +154,8 @@ def sweep(func, alpha_deg, part):
 
 def plot_lift():
     fig, ax = plt.subplots(figsize=(8, 5))
-    a_wb = np.arange(-30, 91, 0.5)    # wing-body: linear to deep stall
-    a_t  = np.arange(-90, 91, 0.5)    # tail: full range to show odd symmetry
+    a_wb = np.linspace(-30, 90, 241)    # wing-body: linear to deep stall
+    a_t  = np.linspace(-90, 90, 361)    # tail: full range to show odd symmetry
     ax.plot(a_wb, sweep(lift_coefficient, a_wb, "wing"), label="wing-body")
     ax.plot(a_t,  sweep(lift_coefficient, a_t, "tail"), label="tail")
     for a in (a1_wb, a3_wb):
