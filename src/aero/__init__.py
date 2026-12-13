@@ -1,0 +1,155 @@
+import numpy as np
+
+# Atmosphere (standard day)
+rho = 1.225          # kg/m^3
+g = 9.81             # m/s^2 (standard gravity, if needed)
+
+# Geometry
+b      = 9.8         # wing span [m]
+S      = 15.7        # wing reference area [m^2]
+St     = 4.67        # tail area [m^2]
+bt     = 3.91        # tail span [m]
+Sn     = 1.5         # nacelle reference area, each nacelle [m^2]
+D      = 7.6         # propeller diameter [m]
+R      = D / 2       # rotor radius [m]
+
+ARwb     = b**2 / S    # wing aspect ratio
+ARt    = bt**2 / St  # tail aspect ratio
+
+# Longitudinal positions (from datum)
+lwb   = 0.16         # datum to wing-body neutral point [m]
+lt    = 6.83         # datum to tail [m]
+lnac  = 0.24         # datum to nacelle tilt shaft [m]
+lcg   = 0.16         # datum to CG (aircraft without nacelles) [m] (Part 1)
+zc    = -0.4         # CG height above reference axis [m]
+lhub  = 2.4          # tilt articulation to rotor hub [m]
+l2    = 0.8          # tilt articulation to nacelle CG [m]
+
+# Masses and inertia
+Mtot  = 6800.0       # max take-off mass [kg]
+Mnac  = 650.0        # mass of each nacelle [kg]
+Iyya  = 17900.0      # pitch inertia, airplane mode [kg m^2]
+Iyyh  = 19400.0      # pitch inertia, helicopter mode [kg m^2]
+
+# Rotor
+sigma = 0.089        # rotor solidity [-]
+Omega = 550.0        # rotor speed [RPM]
+OMEGA = Omega * 2 * np.pi / 60   # rotor speed [rad/s]
+gamma = 3.83         # blade Lock number [-]
+Pmax  = 1160.0       # max power per engine [kW]
+
+# Aerodynamic coefficients
+ewb    = 0.96        # wing-body Oswald efficiency
+CDwb0  = 0.05         # wing-body parasitic drag
+Cm00   = -0.04        # wing-body zero-lift moment coefficient
+et     = 0.6          # tail Oswald efficiency
+CDt0   = 0.01         # tail parasitic drag
+CDn0   = 0.05         # nacelle drag coefficient 0
+CDn1   = 1.5          # nacelle drag coefficient 1
+CDmax  = 1.3          # post-stall max drag (at alpha = 90 deg)
+
+kwb = 1 / (np.pi * ewb * ARwb)    # induced drag factor, wing-body
+kt  = 1 / (np.pi * et * ARt)    # induced drag factor, tail
+
+# Downwash
+eps0     = np.radians(2.0)      # downwash at alpha_wb = 0 [rad]
+deps_dal = 0.2                  # downwash sensitivity d(eps)/d(alpha) [-]
+
+# Lift polar parameters (Eq. 1), in radians
+# wing-body: CL_wb0, alpha_1, alpha_2, alpha_s, alpha_3
+CLwb0 = 0.1
+a1_wb, a2_wb, as_wb, a3_wb = np.radians([8.0, 36.0, 18.0, 24.0])
+
+# tail (symmetric profile: CL_t(-a_t) = -CL_t(a_t))
+CLt0 = 0.0
+a1_t, a2_t, as_t, a3_t = np.radians([8.0, 40.0, 16.0, 20.0])
+
+# Lift slopes from aspect ratio: CL_alpha = 2*pi / (1 + 2/AR)
+CLa_wb = 2 * np.pi / (1 + 2 / ARwb)
+CLa_t  = 2 * np.pi / (1 + 2 / ARt)
+
+# Elevator / cyclic mixing law (Eq. 5)
+kc = -2.5
+Vc = 50.0            # m/s
+de_min = np.radians(-20.0)   # stabilator deflection limits
+de_max = np.radians(10.0)
+
+# Nacelle schedule (Part 2)
+Vin  = 35.0          # m/s
+Vout = 90.0          # m/s
+
+# Trim sweep ranges (Part 1)
+mu_min, mu_max = 0.0, 0.5
+thnac_min, thnac_max = 0.0, np.pi / 2
+
+def lift_coefficient(alpha, part="wing"):
+    if part == "wing":
+        Cl_0 = CLwb0
+        lift_slope = CLa_wb
+        alpha_1 = a1_wb
+        alpha_2 = a2_wb
+        alpha_s = as_wb
+        alpha_3 = a3_wb
+        invert = 1
+
+    if part == "tail":
+        Cl_0 = CLt0
+        lift_slope = CLa_t
+        alpha_1 = a1_t
+        alpha_2 = a2_t
+        alpha_s = as_t
+        alpha_3 = a3_t
+        invert = 1
+
+        if alpha < 0:
+            alpha = -alpha
+            invert = -1
+
+    else:
+        print(f"Check part: {part} isn't \"tail\" or \"wing\". ")
+        return -69.0
+
+    alpha_b = (alpha - alpha_3)/(np.pi/2 - alpha_3)
+
+    if abs(alpha) <= alpha_1: 
+        cl = Cl_0 + lift_slope * alpha
+        cl *= invert 
+
+    elif abs(alpha) <= alpha_3:
+        cl = Cl_0 + (lift_slope * alpha_1) / np.sin(alpha_2) * np.sin((np.pi/2 * (alpha - alpha_1) - alpha_2 * (alpha - alpha_s))/(alpha_s - alpha_1))
+        cl *= invert 
+
+    else:
+        cl_a3 = Cl_0 + (lift_slope * alpha_1) / np.sin(alpha_2) * np.sin((np.pi/2 * (alpha_3 - alpha_1) - alpha_2 * (alpha_3 - alpha_s))/(alpha_s - alpha_1))
+        cl = cl_a3 * ( (1 - alpha_b)**(3/2) - 1/6 * np.sin(2*np.pi*alpha_b))
+        cl *= invert 
+
+    return cl
+
+def drag_coeff(alpha, part="wing"):
+    if part == "wing":
+        AR = ARwb
+        Cd_0 = CDwb0
+        e = ewb
+        lift_slope = CLa_wb
+    elif part == "tail":
+        AR = ARt
+        Cd_0 = CDt0
+        e = et
+        lift_slope = CLa_t
+    elif part == "nacelle":
+        return CDn0 + CDn1 * (1 - np.cos(alpha)) ** 2 
+    else:
+        print(f"Check part: {part} isn't \"tail\", \"wing\" or \"nacelle\". ")
+        return -69.0
+
+    k = 1 / (np.pi * e * AR)
+
+    cd = Cd_0 + k * (lift_slope * alpha) ** 2 * np.cos(2) + (CDmax - Cd_0) * (1 - np.cos(alpha)) ** 2
+
+    return cd
+
+
+
+def main() -> None:
+    print("Hello from aero!")
