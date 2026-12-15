@@ -194,7 +194,7 @@ def dynamics_eq(inputs, loads):
     air_force_t = 1/2 * rho * speed ** 2 * St
     air_force_p = rho * PA * (OMEGA * R) ** 2
     theta_s = theta_1s(inputs[0], speed)
-    
+    alpha_tail = inputs[3] - (eps0 + 0.2 * inputs[3]) + inputs[0]
 
     datum_pos_x = - (lcg * Mfus + (lnac - np.cos(inputs[2]) * l2) * (2 * Mnac)) / Mtot
     datum_pos_y = - (zc * Mfus + np.sin(inputs[2]) * l2 * (2 * Mnac)) / Mtot
@@ -202,33 +202,33 @@ def dynamics_eq(inputs, loads):
 
     aligned_ref_vec = rotate_2d(np.array([1, 0]), -inputs[3]) # rearward
     aligned_hub_vec = rotate_2d(np.array([-1, 0]), -inputs[3] - inputs[2]) # should be pointing towards the front
-    perpendicular_ref_vec = rotate_2d(aligned_ref_vec, -np.pi/2)
+    perpendicular_ref_vec = rotate_2d(aligned_ref_vec, np.pi/2)
     perpendicular_hub_vec = rotate_2d(aligned_hub_vec, -np.pi/2)
 
     wing_pos = datum_pos + aligned_ref_vec * lwb
     tail_pos = datum_pos + aligned_ref_vec * lt
-    hub_pos = datum_pos + aligned_hub_vec * lnac + aligned_hub_vec * lhub
+    hub_pos = datum_pos + aligned_ref_vec * lnac + aligned_hub_vec * lhub
 
     Gravity = np.array([0, -1]) * Mtot * 9.81
     
-    Thrust = aligned_hub_vec * air_force_p * CT([inputs[0], speed, np.rad2deg(inputs[3] + inputs[2])])
-    H_x = perpendicular_hub_vec  * air_force_p * ( CHx([inputs[0], speed, np.rad2deg(inputs[3] + inputs[2])]) + theta_s * CT([inputs[0], speed, np.rad2deg(inputs[3] + inputs[2])]))
+    Thrust = aligned_hub_vec * air_force_p * CT([np.rad2deg(inputs[0]), speed, np.rad2deg(inputs[3] + inputs[2])])
+    H_x = perpendicular_hub_vec  * air_force_p * ( CHx([np.rad2deg(inputs[0]), speed, np.rad2deg(inputs[3] + inputs[2])]) + theta_s * CT([inputs[0], speed, np.rad2deg(inputs[3] + inputs[2])]))
     D_nac = np.array([1,0]) * air_force_n * drag_coeff(inputs[3] + inputs[2], "nacelle")
 
     L_wing = perpendicular_ref_vec * air_force * lift_coefficient(inputs[3], "wing")
     D_wing = np.array([1,0]) * air_force * drag_coeff(inputs[3], "wing")
 
-    L_tail = perpendicular_ref_vec * air_force_t * lift_coefficient(inputs[3], "tail")
-    D_tail = np.array([1,0]) * air_force_t * drag_coeff(inputs[3], "tail")
+    L_tail = perpendicular_ref_vec * air_force_t * lift_coefficient(alpha_tail, "tail")
+    D_tail = np.array([1,0]) * air_force_t * drag_coeff(alpha_tail, "tail")
 
     forces_sum = Thrust + H_x + D_nac + L_wing + D_wing + L_tail + D_tail + Gravity
-    moments_sum = np.cross(Thrust, hub_pos) + np.cross(H_x, hub_pos) + np.cross(D_nac, hub_pos) + np.cross(L_wing, wing_pos) + np.cross(D_wing, wing_pos) + np.cross(L_tail, tail_pos) + np.cross(D_tail, tail_pos) + air_force * Cm00
+    moments_sum = np.cross(hub_pos, Thrust) + np.cross(hub_pos, H_x) + np.cross(hub_pos, D_nac) + np.cross(wing_pos, L_wing) + np.cross(wing_pos, D_wing) + np.cross(tail_pos, L_tail) + np.cross( tail_pos, D_tail) + air_force * Cm00 * c
 
     return forces_sum / air_force_p, moments_sum / (air_force_p * c)
 
 def solve_general_trim():
-    mu = np.arange(0, 0.5, 0.0001)
-    theta_nac = np.arange(0, 90, 0.1)
+    mu = np.arange(0, 0.5, 0.1)
+    theta_nac = np.arange(0, np.pi/2, 0.1)
     theta0_grid, V_grid, shaft_grid, loads = load_hub_loads()
 
     # print(CT([10.0, 40.0, 60.0]))   # theta0 = 10 deg, V = 40 m/s, shaft = 60 deg
@@ -256,7 +256,7 @@ def load_hub_loads(path=DATA_FILE):
     for name, col in (("CHx", 3), ("CT", 4), ("CQ", 5)):
         values = data[order, col].reshape(n0, n1, n2)
         loads[name] = RegularGridInterpolator(points, values,
-                                              bounds_error=False,
+                                              bounds_error=True,
                                               fill_value=None)
     return theta0, V, shaft, loads
 
