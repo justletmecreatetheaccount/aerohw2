@@ -194,7 +194,7 @@ def dynamics_eq(inputs, loads):
     air_force_t = 1/2 * rho * speed ** 2 * St
     air_force_p = rho * PA * (OMEGA * R) ** 2
     theta_s = theta_1s(inputs[0], speed)
-    alpha_tail = inputs[3] - (eps0 + 0.2 * inputs[3]) + inputs[0]
+    alpha_tail = inputs[3] - (eps0 + deps_dal * inputs[3]) + inputs[0]
 
     datum_pos_x = - (lcg * Mfus + (lnac - np.cos(inputs[2]) * l2) * (2 * Mnac)) / Mtot
     datum_pos_y = - (zc * Mfus + np.sin(inputs[2]) * l2 * (2 * Mnac)) / Mtot
@@ -208,6 +208,7 @@ def dynamics_eq(inputs, loads):
     wing_pos = datum_pos + aligned_ref_vec * lwb
     tail_pos = datum_pos + aligned_ref_vec * lt
     hub_pos = datum_pos + aligned_ref_vec * lnac + aligned_hub_vec * lhub
+    nac_pos = datum_pos + aligned_ref_vec * lnac + aligned_hub_vec * l2
 
     Gravity = np.array([0, -1]) * Mtot * 9.81
     
@@ -222,13 +223,15 @@ def dynamics_eq(inputs, loads):
     D_tail = np.array([1,0]) * air_force_t * drag_coeff(alpha_tail, "tail")
 
     forces_sum = Thrust + H_x + D_nac + L_wing + D_wing + L_tail + D_tail + Gravity
-    moments_sum = np.cross(hub_pos, Thrust) + np.cross(hub_pos, H_x) + np.cross(hub_pos, D_nac) + np.cross(wing_pos, L_wing) + np.cross(wing_pos, D_wing) + np.cross(tail_pos, L_tail) + np.cross( tail_pos, D_tail) + air_force * Cm00 * c
+    moments_sum = np.cross(hub_pos, Thrust) + np.cross(hub_pos, H_x) + np.cross(nac_pos, D_nac) + np.cross(wing_pos, L_wing) + np.cross(wing_pos, D_wing) + np.cross(tail_pos, L_tail) + np.cross( tail_pos, D_tail) + air_force * Cm00 * c
 
     return forces_sum / air_force_p, moments_sum / (air_force_p * c)
 
 def solve_general_trim():
-    mu = np.arange(0, 0.5, 0.1)
-    theta_nac = np.arange(0, np.pi/2, 0.1)
+    step = 0.01
+    mu = np.arange(0 - step, 0.5 + step, step)
+    step = 0.1
+    theta_nac = np.arange(0 - step, np.pi/2 + step, step)
     theta0_grid, V_grid, shaft_grid, loads = load_hub_loads()
 
     # print(CT([10.0, 40.0, 60.0]))   # theta0 = 10 deg, V = 40 m/s, shaft = 60 deg
