@@ -188,7 +188,7 @@ def dynamics_eq(inputs, loads):
     """
     CT = loads["CT"]
     CHx = loads["CHx"]
-    speed = inputs[4] * R * Omega #I dont think its OMEGA
+    speed = inputs[4] * R * OMEGA
     air_force = 1/2 * rho * speed ** 2 * S
     air_force_n = 1/2 * rho * speed ** 2 * Sn
     air_force_t = 1/2 * rho * speed ** 2 * St
