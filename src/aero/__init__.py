@@ -212,7 +212,7 @@ def dynamics_eq(inputs, loads):
     Gravity = np.array([0, -1]) * Mtot * 9.81
     
     Thrust = aligned_hub_vec * air_force_p * CT([inputs[0], speed, np.rad2deg(inputs[3] + inputs[2])])
-    H_x = perpendicular_hub_vec  * air_force_p * CHx([inputs[0], speed, np.rad2deg(inputs[3] + inputs[2])])
+    H_x = perpendicular_hub_vec  * air_force_p * ( CHx([inputs[0], speed, np.rad2deg(inputs[3] + inputs[2])]) + theta_s * CT([inputs[0], speed, np.rad2deg(inputs[3] + inputs[2])]))
     D_nac = np.array([1,0]) * air_force_n * drag_coeff(inputs[3] + inputs[2], "nacelle")
 
     L_wing = perpendicular_ref_vec * air_force * lift_coefficient(inputs[3], "wing")
