@@ -180,7 +180,7 @@ def find_trim():
     return scipy.optimize.root_scalar(dxt_nac_to_cg, bracket=(-np.pi/2, np.pi/2))
     
 
-## QUESTION 4
+## QUESTION 5
 def dynamics_eq(inputs, loads):
     """
         inputs: [delta_e, theta_0, theta_nac, alpha, mu]
