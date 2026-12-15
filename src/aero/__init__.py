@@ -1,7 +1,10 @@
+import scipy
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.interpolate import RegularGridInterpolator
 
 ### ALL Plotting and pdf data extraction is AI (Mistral)
+DATA_FILE = "data/xv15_hub_loads_dimensionless.csv"
 # Atmosphere (standard day)
 rho = 1.225          # kg/m^3
 g = 9.81             # m/s^2 (standard gravity, if needed)
@@ -9,11 +12,13 @@ g = 9.81             # m/s^2 (standard gravity, if needed)
 # Geometry
 b      = 9.8         # wing span [m]
 S      = 15.7        # wing reference area [m^2]
+c = S / b       # chord [m]
 St     = 4.67        # tail area [m^2]
 bt     = 3.91        # tail span [m]
 Sn     = 1.5         # nacelle reference area, each nacelle [m^2]
 D      = 7.6         # propeller diameter [m]
-R      = D / 2       # rotor radius [m]
+R = D / 2       # rotor radius [m]
+PA = np.pi * R**2 # propeller disk area [m^2]
 
 ARwb     = b**2 / S    # wing aspect ratio
 ARt    = bt**2 / St  # tail aspect ratio
@@ -30,6 +35,7 @@ l2    = 0.8          # tilt articulation to nacelle CG [m]
 # Masses and inertia
 Mtot  = 6800.0       # max take-off mass [kg]
 Mnac  = 650.0        # mass of each nacelle [kg]
+Mfus = Mtot - 2 * Mnac
 Iyya  = 17900.0      # pitch inertia, airplane mode [kg m^2]
 Iyyh  = 19400.0      # pitch inertia, helicopter mode [kg m^2]
 
@@ -84,6 +90,19 @@ Vout = 90.0          # m/s
 mu_min, mu_max = 0.0, 0.5
 thnac_min, thnac_max = 0.0, np.pi / 2
 
+def rotate_2d(vectors: np.ndarray, angle: float, degrees: bool = False) -> np.ndarray:
+    """Rotate 2D vector(s) counter-clockwise around the origin."""
+    v = np.asarray(vectors, dtype=float)
+    theta = np.deg2rad(angle) if degrees else angle
+    c, s = np.cos(theta), np.sin(theta)
+    R = np.array([[c, -s],
+                  [s,  c]])
+    return v @ R.T
+
+def theta_1s(delta_e, speed):
+    return kc * max(0, 1 - speed/Vc) * delta_e
+
+## QUESTION 2
 def lift_coefficient(alpha, part="wing"):
     if part == "wing":
         Cl_0 = CLwb0
@@ -130,12 +149,10 @@ def lift_coefficient(alpha, part="wing"):
 def drag_coeff(alpha, part="wing"):
     if part == "wing":
         Cd_0 = CDwb0
-        e = ewb
         k = kwb
         lift_slope = CLa_wb
     elif part == "tail":
         Cd_0 = CDt0
-        e = et
         k = kt
         lift_slope = CLa_t
     elif part == "nacelle":
@@ -146,6 +163,102 @@ def drag_coeff(alpha, part="wing"):
     cd = Cd_0 + k * (lift_slope * alpha) ** 2 * np.cos(alpha) + (CDmax - Cd_0) * (1 - np.cos(alpha)) ** 2
 
     return cd
+
+def dxt_nac_to_cg(pitch):
+    theta_nac = np.pi/2 - pitch
+    total_cg_pos_x = (lcg * Mfus + (lnac - np.cos(theta_nac) * l2) * (2 * Mnac)) / Mtot
+    total_cg_pos_y = (zc * Mfus + np.sin(theta_nac) * l2 * (2 * Mnac)) / Mtot
+
+    return (lnac - total_cg_pos_x) * np.cos(pitch) - total_cg_pos_y * np.sin(pitch)
+
+def find_trim():
+    # Forces acting when hover are
+    # Gravity
+    # Thrust
+    # We must align them along y
+
+    return scipy.optimize.root_scalar(dxt_nac_to_cg, bracket=(-np.pi/2, np.pi/2))
+    
+
+## QUESTION 4
+def dynamics_eq(inputs, loads):
+    """
+        inputs: [delta_e, theta_0, theta_nac, alpha, mu]
+                 0      , 1      , 2        , 3    , 4
+    """
+    CT = loads["CT"]
+    CHx = loads["CHx"]
+    speed = inputs[4] * R * Omega #I dont think its OMEGA
+    air_force = 1/2 * rho * speed ** 2 * S
+    air_force_n = 1/2 * rho * speed ** 2 * Sn
+    air_force_t = 1/2 * rho * speed ** 2 * St
+    air_force_p = rho * PA * (OMEGA * R) ** 2
+    theta_s = theta_1s(inputs[0], speed)
+    
+
+    datum_pos_x = - (lcg * Mfus + (lnac - np.cos(inputs[2]) * l2) * (2 * Mnac)) / Mtot
+    datum_pos_y = - (zc * Mfus + np.sin(inputs[2]) * l2 * (2 * Mnac)) / Mtot
+    datum_pos = rotate_2d(np.array([datum_pos_x, datum_pos_y]), -inputs[3]) # should be pointing towards the front I think
+
+    aligned_ref_vec = rotate_2d(np.array([1, 0]), -inputs[3]) # rearward
+    aligned_hub_vec = rotate_2d(np.array([-1, 0]), -inputs[3] - inputs[2]) # should be pointing towards the front
+    perpendicular_ref_vec = rotate_2d(aligned_ref_vec, -np.pi/2)
+    perpendicular_hub_vec = rotate_2d(aligned_hub_vec, -np.pi/2)
+
+    wing_pos = datum_pos + aligned_ref_vec * lwb
+    tail_pos = datum_pos + aligned_ref_vec * lt
+    hub_pos = datum_pos + aligned_hub_vec * lnac + aligned_hub_vec * lhub
+
+    Gravity = np.array([0, -1]) * Mtot * 9.81
+    
+    Thrust = aligned_hub_vec * CT([inputs[0], speed, np.rad2deg(inputs[3] + inputs[2])])
+    H_x = perpendicular_hub_vec * CHx([inputs[0], speed, np.rad2deg(inputs[3] + inputs[2])])
+    D_nac = np.array([1,0]) * air_force_n * drag_coeff(inputs[3] + inputs[2], "nacelle")
+
+    L_wing = perpendicular_ref_vec * air_force * lift_coefficient(inputs[3], "wing")
+    D_wing = np.array([1,0]) * air_force * drag_coeff(inputs[3], "wing")
+
+    L_tail = perpendicular_ref_vec * air_force_t * lift_coefficient(inputs[3], "tail")
+    D_tail = np.array([1,0]) * air_force_t * drag_coeff(inputs[3], "tail")
+
+    forces_sum = Thrust + H_x + D_nac + L_wing + D_wing + L_tail + D_tail + Gravity
+    moments_sum = np.cross(Thrust, hub_pos) + np.cross(H_x, hub_pos) + np.cross(D_nac, hub_pos) + np.cross(L_wing, wing_pos) + np.cross(D_wing, wing_pos) + np.cross(L_tail, tail_pos) + np.cross(D_tail, tail_pos) + air_force * Cm00
+
+    return forces_sum / air_force_p, moments_sum / (air_force_p * c)
+
+def solve_general_trim():
+    mu = np.arange(0, 0.5, 0.0001)
+    theta_nac = np.arange(0, 90, 0.1)
+    theta0_grid, V_grid, shaft_grid, loads = load_hub_loads()
+
+    # print(CT([10.0, 40.0, 60.0]))   # theta0 = 10 deg, V = 40 m/s, shaft = 60 deg
+
+    pass
+
+def load_hub_loads(path=DATA_FILE):
+    """Load tabulated hub loads and return per-load interpolators.
+
+    Query points are (theta0 [deg], V [m/s], shaft_pitch [deg]).
+    """
+    data = np.loadtxt(path, delimiter=",", skiprows=1)
+
+    theta0 = np.unique(data[:, 0])   # slowest-varying axis
+    V      = np.unique(data[:, 1])
+    shaft  = np.unique(data[:, 2])   # fastest-varying axis
+    n0, n1, n2 = len(theta0), len(V), len(shaft)
+    assert data.shape[0] == n0 * n1 * n2, "grid is not complete"
+
+    # sort into C order (theta0, V, shaft) then reshape to the grid
+    order = np.lexsort((data[:, 2], data[:, 1], data[:, 0]))
+    points = (theta0, V, shaft)
+
+    loads = {}
+    for name, col in (("CHx", 3), ("CT", 4), ("CQ", 5)):
+        values = data[order, col].reshape(n0, n1, n2)
+        loads[name] = RegularGridInterpolator(points, values,
+                                              bounds_error=False,
+                                              fill_value=None)
+    return theta0, V, shaft, loads
 
 
 def sweep(func, alpha_deg, part):
@@ -182,13 +295,89 @@ def plot_drag():
     ax.legend()
     ax.grid(True)
     return fig
+#### DRAW A PLANE
+
+ARTIC  = np.array([lnac, 0.0])
+FUS_CG = np.array([lcg, zc])
+def shaft_dir(tnac):
+    """Unit vector along the shaft, body axes (x aft, z up)."""
+    return np.array([-np.cos(tnac), np.sin(tnac)])
+
+def nacelle_cg(tnac):
+    return ARTIC + l2 * shaft_dir(tnac)
+
+def total_cg(tnac):
+    return (Mfus * FUS_CG + 2 * Mnac * nacelle_cg(tnac)) / Mtot
+
+
+# crude placeholder outline: replace with your own drawing to taste
+FUSELAGE = np.array([
+    [-2.9,  0.1],   # nose tip
+    [-1.0,  1.0],
+    [ 1.8,  1.0],
+    [ 5.0,  0.4],
+    [ 7.0,  0.9],   # tail tip
+    [ 7.0,  0.2],
+    [ 5.0, -0.4],
+    [ 1.0, -1.1],
+    [-1.5, -1.1],
+    [-2.6, -0.5],
+])
+
+def draw(angles_deg=(0, 45, 90)):
+    fig, ax = plt.subplots(figsize=(11, 5.5))
+
+    ax.fill(FUSELAGE[:, 0], FUSELAGE[:, 1], color="0.85", zorder=1)
+    ax.plot([0.0, 1.0], [-0.3, -0.3], lw=8, color="0.6", zorder=2)  # wing
+    ax.plot([lt, lt], [0.2, 1.0], lw=8, color="0.6", zorder=2)      # tail
+
+    for i, a in enumerate(np.radians(angles_deg)):
+        c = plt.cm.viridis(i / max(len(angles_deg) - 1, 1))
+        hub = ARTIC + lhub * shaft_dir(a)
+        ax.plot([ARTIC[0], hub[0]], [ARTIC[1], hub[1]], color=c, lw=3,
+                label=f"nacelle {np.degrees(a):.0f} deg")
+        ax.plot(*nacelle_cg(a), "o", color=c, ms=6)
+        ax.plot(*total_cg(a), "*", color=c, ms=15)
+
+    # total CG locus over all nacelle angles (it comes out as a circular arc)
+    th = np.radians(np.linspace(0, 180, 200))
+    loc = np.array([total_cg(t) for t in th])
+    ax.plot(loc[:, 0], loc[:, 1], "k--", lw=1, label="total CG locus")
+
+    # the only shaft direction whose line passes through the total CG:
+    # the articulation -> fuselage CG direction, extended both ways
+    d = FUS_CG - ARTIC
+    line = np.array([ARTIC - 1.5 * d, ARTIC + 3 * d])
+    ax.plot(line[:, 0], line[:, 1], color="crimson", lw=1.5,
+            label="shaft direction for CG on thrust line")
+
+    ax.plot(*FUS_CG, "k+", ms=14, mew=2)
+    ax.annotate("CG without nacelles", FUS_CG, (FUS_CG[0] + 0.2, FUS_CG[1] - 0.0))
+    ax.plot(*ARTIC, "ks", ms=8)
+    ax.annotate("tilt articulation", ARTIC, (ARTIC[0] + 0.2, ARTIC[1] + 0.0))
+
+    ax.set_aspect("equal")
+    ax.set_xlabel("x [m] aft of datum")
+    ax.set_ylabel("z [m] up")
+    ax.legend(loc="upper left", fontsize=8)
+    ax.grid(True, alpha=0.3)
+    return fig
 
 
 def main() -> None:
     print("Hello from aero!")
     # calls
-    fig1 = plot_lift()
+    # fig1 = plot_lift()
     # fig1.savefig("cl_polars.png", dpi=150)
-    fig2 = plot_drag()
+    # fig2 = plot_drag()
     # fig2.savefig("cd_polars.png", dpi=150)
+
+    # usage
+    theta0_grid, V_grid, shaft_grid, loads = load_hub_loads()
+    CT = loads["CT"]
+    print(CT([10.0, 40.0, 60.0]))   # theta0 = 10 deg, V = 40 m/s, shaft = 60 deg
+
+    sol_angle = find_trim().root * 180 / np.pi
+    print(sol_angle)
+    fig = draw((0, 45, 90, 90 - sol_angle))
     plt.show()
