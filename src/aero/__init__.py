@@ -213,7 +213,7 @@ def dynamics_eq(inputs, loads):
     Gravity = np.array([0, -1]) * Mtot * 9.81
     
     Thrust = 2 * aligned_hub_vec * air_force_p * CT([np.rad2deg(inputs[0]), speed, np.rad2deg(inputs[3] + inputs[2])])
-    H_x = 2 * perpendicular_hub_vec  * air_force_p * ( CHx([np.rad2deg(inputs[0]), speed, np.rad2deg(inputs[3] + inputs[2])]) + theta_s * CT([inputs[0], speed, np.rad2deg(inputs[3] + inputs[2])]))
+    H_x = 2 * perpendicular_hub_vec  * air_force_p * ( CHx([np.rad2deg(inputs[0]), speed, np.rad2deg(inputs[3] + inputs[2])]) + theta_s * CT([np.rad2deg(inputs[0]), speed, np.rad2deg(inputs[3] + inputs[2])]))
     D_nac = 2 * np.array([1,0]) * air_force_n * drag_coeff(inputs[3] + inputs[2], "nacelle")
 
     L_wing = perpendicular_ref_vec * air_force * lift_coefficient(inputs[3], "wing")
@@ -227,16 +227,199 @@ def dynamics_eq(inputs, loads):
 
     return forces_sum / air_force_p, moments_sum / (air_force_p * c)
 
-def solve_general_trim():
-    step = 0.01
-    mu = np.arange(0 - step, 0.5 + step, step)
-    step = 0.1
-    theta_nac = np.arange(0 - step, np.pi/2 + step, step)
-    theta0_grid, V_grid, shaft_grid, loads = load_hub_loads()
+## QUESTION 5 -- trim sweep, solve and plot
 
-    # print(CT([10.0, 40.0, 60.0]))   # theta0 = 10 deg, V = 40 m/s, shaft = 60 deg
+# failure classes
+TRIMMED, DE_LIMIT, TH0_EDGE, NO_SOL, OUTSIDE = 0, 1, 2, 3, 4
+STATUS_LABELS = ("trimmed", "delta_e limit", "collective at table edge",
+                 "no solution", "outside table (V)")
 
-    pass
+
+def trim_residual(x, loads, theta_nac, mu):
+    """Residual [Fx, Fz, M] (non-dimensional) at fixed (mu, theta_nac).
+    x = [delta_e, theta_0, alpha], all in radians."""
+    F, M = dynamics_eq([x[0], x[1], theta_nac, x[2], mu], loads)
+    return np.array([F[0], F[1], M])
+
+
+def solve_trim_point(loads, grids, mu, theta_nac, x0, tol=1e-6):
+    """Trim one (mu, theta_nac) cell.
+
+    delta_e is left unbounded so that saturation is detected cleanly
+    (a converged solution needing |delta_e| beyond the limits is a
+    physical failure, recorded as DE_LIMIT). theta_0 is bounded to the
+    table range so the interpolator never sees an invalid collective.
+    """
+    theta0_g, V_g, shaft_g = grids
+    speed = mu * R * OMEGA
+    if speed > np.max(V_g) + 1e-9 or speed < np.min(V_g) - 1e-9:
+        return {"status": OUTSIDE, "x": None, "res": np.inf}
+
+    lo = np.array([-np.inf, np.deg2rad(np.min(theta0_g)), -np.pi / 2])
+    hi = np.array([np.inf, np.deg2rad(np.max(theta0_g)), np.pi / 2])
+
+    starts = [np.clip(np.asarray(x0, float), lo, hi)]
+    # regime-dependent fallback if the continuation guess fails
+    if theta_nac > np.pi / 4:
+        starts.append(np.array([-0.01, 0.08, -0.02]))   # helicopter-like
+    else:
+        starts.append(np.array([-0.05, 0.40, 0.10]))    # airplane-like
+
+    best = None
+    for start in starts:
+        try:
+            sol = scipy.optimize.least_squares(
+                trim_residual, start, bounds=(lo, hi),
+                args=(loads, theta_nac, mu),
+                xtol=1e-12, ftol=1e-12, gtol=1e-12)
+        except Exception:
+            continue    # trial step left the table domain (shaft angle)
+        r = np.linalg.norm(sol.fun)
+        if r < tol:
+            status = TRIMMED if de_min <= sol.x[0] <= de_max else DE_LIMIT
+            return {"status": status, "x": sol.x, "res": r}
+        if best is None or r < best["res"]:
+            best = {"status": None, "x": sol.x, "res": r}
+
+    if best is not None:
+        x = best["x"]
+        at_edge = (x[1] <= lo[1] + 1e-6) or (x[1] >= hi[1] - 1e-6)
+        best["status"] = TH0_EDGE if at_edge else NO_SOL
+        return best
+    return {"status": NO_SOL, "x": None, "res": np.inf}
+
+
+def trim_power_ratio(loads, x, theta_nac, mu):
+    """P_req / P_avail at a trim point. P_req = 2 * Q * Omega per rotor pair,
+    P_avail = 2 engines at Pmax."""
+    speed = mu * R * OMEGA
+    query = [np.rad2deg(x[1]), speed, np.rad2deg(x[2] + theta_nac)]
+    CQ = loads["CQ"](query)[0]
+    P_req = 2 * CQ * rho * PA * (OMEGA * R) ** 2 * R * OMEGA
+    return P_req / (2 * Pmax * 1e3)
+
+
+def solve_general_trim(n_mu=26, n_nac=19):
+    """Sweep mu in [0, 0.5] and theta_nac in [0, 90 deg] with continuation."""
+    theta0_g, V_g, shaft_g, loads = load_hub_loads()
+    grids = (theta0_g, V_g, shaft_g)
+    mu_grid = np.linspace(mu_min, mu_max, n_mu)
+    nac_grid = np.linspace(thnac_min, thnac_max, n_nac)
+
+    keys = ("delta_e", "theta_0", "alpha", "theta_1s", "power_ratio")
+    res = {k: np.full((n_mu, n_nac), np.nan) for k in keys}
+    status = np.full((n_mu, n_nac), -1, dtype=int)
+
+    for i, mu in enumerate(mu_grid):
+        # continuation: walk nacelle 90 deg -> 0 within each mu row
+        for j in range(n_nac - 1, -1, -1):
+            tnac = nac_grid[j]
+            guess = None
+            for ii, jj in ((i, j + 1), (i - 1, j), (i - 1, j + 1)):
+                if 0 <= ii < n_mu and 0 <= jj < n_nac \
+                        and np.isfinite(res["theta_0"][ii, jj]):
+                    guess = np.array([res["delta_e"][ii, jj],
+                                      res["theta_0"][ii, jj],
+                                      res["alpha"][ii, jj]])
+                    break
+            if guess is None:
+                guess = (np.array([-0.01, 0.08, -0.02]) if tnac > np.pi / 4
+                         else np.array([-0.05, 0.40, 0.10]))
+
+            sol = solve_trim_point(loads, grids, mu, tnac, guess)
+            status[i, j] = sol["status"]
+            if sol["x"] is not None and sol["status"] in (TRIMMED, DE_LIMIT):
+                x = sol["x"]
+                res["delta_e"][i, j] = x[0]
+                res["theta_0"][i, j] = x[1]
+                res["alpha"][i, j] = x[2]
+                res["theta_1s"][i, j] = theta_1s(x[0], mu * R * OMEGA)
+                if sol["status"] == TRIMMED:
+                    res["power_ratio"][i, j] = trim_power_ratio(loads, x, tnac, mu)
+    return mu_grid, nac_grid, res, status
+
+
+def print_trim_summary(status):
+    print("trim sweep summary (cells per failure class):")
+    for code, name in enumerate(STATUS_LABELS):
+        n = int(np.sum(status == code))
+        if n:
+            print(f"  {name}: {n}")
+
+
+def plot_trim(mu_grid, nac_grid, res, status):
+    """Trim variables vs (mu, theta_nac). White cells: not trimmable."""
+    nac_deg = np.rad2deg(nac_grid)
+    fig, axes = plt.subplots(2, 2, figsize=(11, 8), sharex=True, sharey=True)
+    panels = (("delta_e", r"$\delta_e$ [deg]"), ("theta_0", r"$\theta_0$ [deg]"),
+              ("alpha", r"$\alpha$ [deg]"), ("theta_1s", r"$\theta_{1s}$ [deg]"))
+    for ax, (key, label) in zip(axes.flat, panels):
+        Z = np.rad2deg(res[key])
+        Z = np.where(status == TRIMMED, Z, np.nan)
+        pcm = ax.pcolormesh(mu_grid, nac_deg, Z.T, shading="nearest", cmap="viridis")
+        fig.colorbar(pcm, ax=ax, label=label)
+        ax.set_xlabel(r"$\mu$")
+        ax.set_ylabel(r"$\theta_{\mathrm{nac}}$ [deg]")
+        ax.set_title(label)
+    fig.tight_layout()
+    return fig
+
+
+def plot_status(mu_grid, nac_grid, status):
+    from matplotlib.colors import ListedColormap, BoundaryNorm
+    nac_deg = np.rad2deg(nac_grid)
+    fig, ax = plt.subplots(figsize=(7, 5))
+    cmap = ListedColormap(["#2ca02c", "#ff7f0e", "#d62728", "#9467bd", "#7f7f7f"])
+    norm = BoundaryNorm(np.arange(-0.5, 5.5), cmap.N)
+    pcm = ax.pcolormesh(mu_grid, nac_deg, status.T, shading="nearest",
+                        cmap=cmap, norm=norm)
+    cbar = fig.colorbar(pcm, ax=ax, ticks=np.arange(5))
+    cbar.ax.set_yticklabels(STATUS_LABELS)
+    ax.set_xlabel(r"$\mu$")
+    ax.set_ylabel(r"$\theta_{\mathrm{nac}}$ [deg]")
+    ax.set_title("trim feasibility map")
+    fig.tight_layout()
+    return fig
+
+
+def min_power_transition(mu_grid, nac_grid, res, status):
+    """For each mu, the nacelle angle minimising required power."""
+    mus, nacs, ratio = [], [], []
+    for i in range(len(mu_grid)):
+        jj_ok = np.where(status[i] == TRIMMED)[0]
+        if jj_ok.size == 0:
+            continue
+        p = res["power_ratio"][i, jj_ok]
+        j = jj_ok[np.nanargmin(np.where(np.isfinite(p), p, np.inf))]
+        mus.append(mu_grid[i])
+        nacs.append(np.rad2deg(nac_grid[j]))
+        ratio.append(res["power_ratio"][i, j])
+    return np.array(mus), np.array(nacs), np.array(ratio)
+
+
+def plot_power(mu_grid, nac_grid, res, status):
+    """Q6: power ratio over the sweep + along the min-power transition."""
+    nac_deg = np.rad2deg(nac_grid)
+    mus, nacs, ratio = min_power_transition(mu_grid, nac_grid, res, status)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.5))
+
+    Z = np.where(status == TRIMMED, res["power_ratio"], np.nan)
+    pcm = ax1.pcolormesh(mu_grid, nac_deg, Z.T, shading="nearest", cmap="magma")
+    fig.colorbar(pcm, ax=ax1, label=r"$P_{req}/P_{avail}$")
+    ax1.plot(mus, nacs, "o-", color="cyan", ms=4, label="min-power transition")
+    ax1.set_xlabel(r"$\mu$")
+    ax1.set_ylabel(r"$\theta_{\mathrm{nac}}$ [deg]")
+    ax1.set_title("required / available power")
+    ax1.legend()
+
+    ax2.plot(mus * R * OMEGA, ratio, "o-", ms=4)
+    ax2.axhline(1.0, color="r", ls="--", label="available power")
+    ax2.set_xlabel("V [m/s]")
+    ax2.set_ylabel(r"$P_{req}/P_{avail}$")
+    ax2.set_title("along the min-power transition")
+    ax2.legend()
+    fig.tight_layout()
+    return fig
 
 def load_hub_loads(path=DATA_FILE):
     """Load tabulated hub loads and return per-load interpolators.
@@ -376,11 +559,17 @@ def main() -> None:
     # fig2.savefig("cd_polars.png", dpi=150)
 
     # usage
-    theta0_grid, V_grid, shaft_grid, loads = load_hub_loads()
-    CT = loads["CT"]
-    print(CT([10.0, 40.0, 60.0]))   # theta0 = 10 deg, V = 40 m/s, shaft = 60 deg
+    # theta0_grid, V_grid, shaft_grid, loads = load_hub_loads()
+    # CT = loads["CT"]
+    # print(CT([10.0, 40.0, 60.0]))   # theta0 = 10 deg, V = 40 m/s, shaft = 60 deg
 
-    sol_angle = find_trim().root * 180 / np.pi
-    print(sol_angle)
-    fig = draw((0, 45, 90, 90 - sol_angle))
+    # sol_angle = find_trim().root * 180 / np.pi
+    # print(sol_angle)
+    # fig = draw((0, 45, 90, 90 - sol_angle))
+    # plt.show()
+    mu_grid, nac_grid, res, status = solve_general_trim()
+    print_trim_summary(status)
+    fig_trim = plot_trim(mu_grid, nac_grid, res, status)
+    fig_status = plot_status(mu_grid, nac_grid, status)
+    fig_power = plot_power(mu_grid, nac_grid, res, status)
     plt.show()
