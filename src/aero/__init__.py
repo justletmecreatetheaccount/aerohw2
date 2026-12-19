@@ -359,8 +359,8 @@ def solve_trim_p2(speed):
     sol["theta_nac"] = theta_nac
     return sol
 
-def airframe_loads(alpha, speed, delta_e, theta_nac):
-    # AI readapted dynamics_eq
+def airframe_loads(alpha, speed, delta_e, theta_nac, CT, CHx, theta_1s_trim):
+    # AI readapted dynamics_eq WITHOUT THRUST inverted frame
     qbar = 0.5 * rho * speed ** 2
     at = alpha - (eps0 + deps_dal * alpha) + delta_e   # tail AoA, Eq. 2
     an = alpha + theta_nac                             # nacelle angle to freestream
@@ -385,6 +385,20 @@ def airframe_loads(alpha, speed, delta_e, theta_nac):
       + (r_t[1]  * D_t  - r_t[0]  * L_t) \
       + (r_n[1]  * D_n) \
       + qbar * S * c * Cm00
+ # ---------------- rotors (both): thrust + hub force ----------------
+    Fp    = rho * PA * (OMEGA * R) ** 2                       # rotor force scale
+    CHx   = CHx + theta_1s_trim * CT    # cyclic term, FROZEN at trim
+    T, Hx = Fp * CT, Fp * CHx                                  # per rotor
+
+    ct, st = np.cos(theta_nac), np.sin(theta_nac)
+    # body axes (x fwd, z down): shaft s = (cos, -sin), in-plane h = (-sin, -cos)
+    X_r = 2 * ( T * ct - Hx * st)
+    Z_r = 2 * (-T * st - Hx * ct)
+    r_hub = np.array([lnac - lhub * ct, lhub * st]) - cg       # (x aft, z up)
+
+    X += X_r
+    Z += Z_r
+    M += r_hub[1] * (-X_r) - r_hub[0] * (-Z_r)                 # rz*Fx - rx*Fz, (x aft, z up)
 
     return np.array([X, Z, M]) / (qbar * S * np.array([1.0, 1.0, c]))
 
@@ -394,7 +408,7 @@ def airframe_derivatives(sol, h=1e-5):
     de0, alpha0 = sol["x"][0], sol["x"][2]
     tnac, V0    = sol["theta_nac"], sol["speed"]
 
-    C   = lambda a, V: airframe_loads(a, V, de0, tnac)
+    C   = lambda a, V: airframe_loads(a, V, de0, tnac, 0, 0, 0)
     C0  = C(alpha0, V0)                                  # (CX0, CZ0, Cm0), airframe
     C_a = (C(alpha0 + h, V0) - C0) / h                   # d/dalpha  -> w row
     C_v = (C(alpha0, V0 * (1 + h)) - C0) / (V0 * h)      # dC/dV, coefficient channel
@@ -447,8 +461,10 @@ def find_rotorless_eigen_values(speeds):
     eig = []
     for speed in speeds:
         A = rotorless_A(speed)
+        print(A)
         eig.append(np.linalg.eigvals(A))
     return np.array(eig)
+
 
 def print_trim_summary(status):
     print("trim sweep summary (cells per failure class):")
