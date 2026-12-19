@@ -1,7 +1,8 @@
-import scipy
 import matplotlib.pyplot as plt
 import numpy as np
+import scipy
 from scipy.interpolate import RegularGridInterpolator
+from tqdm import tqdm
 
 ### ALL Plotting and pdf data extraction is AI (Mistral)
 DATA_FILE = "data/xv15_hub_loads_dimensionless.csv"
@@ -101,6 +102,17 @@ def rotate_2d(vectors: np.ndarray, angle: float, degrees: bool = False) -> np.nd
 
 def theta_1s(delta_e, speed):
     return kc * max(0, 1 - speed/Vc) * delta_e
+
+def cross2(a, b): # Use this because 2D cross is deprecated in numpy (Thank you for not displaying any errors)
+    return a[0]*b[1] - a[1]*b[0]
+
+def p2_theta_nac(speed):
+    if speed < Vin:
+        return np.pi/2
+    elif speed > Vout:
+        return 0
+    else:
+        return (np.pi * (Vout - speed))/(2 * (Vout - Vin))
 
 ## QUESTION 2
 def lift_coefficient(alpha, part="wing"):
@@ -223,11 +235,11 @@ def dynamics_eq(inputs, loads):
     D_tail = np.array([1,0]) * air_force_t * drag_coeff(alpha_tail, "tail")
 
     forces_sum = Thrust + H_x + D_nac + L_wing + D_wing + L_tail + D_tail + Gravity
-    moments_sum = np.cross(hub_pos, Thrust) + np.cross(hub_pos, H_x) + np.cross(nac_pos, D_nac) + np.cross(wing_pos, L_wing) + np.cross(wing_pos, D_wing) + np.cross(tail_pos, L_tail) + np.cross( tail_pos, D_tail) + air_force * Cm00 * c
+    moments_sum = cross2(hub_pos, Thrust) + cross2(hub_pos, H_x) + cross2(nac_pos, D_nac) + cross2(wing_pos, L_wing) + cross2(wing_pos, D_wing) + cross2(tail_pos, L_tail) + cross2( tail_pos, D_tail) + air_force * Cm00 * c
 
     return forces_sum / air_force_p, moments_sum / (air_force_p * c)
 
-## QUESTION 5 -- trim sweep, solve and plot
+## -- trim sweep, solve and plot
 
 # failure classes
 TRIMMED, DE_LIMIT, TH0_EDGE, NO_SOL, OUTSIDE = 0, 1, 2, 3, 4
@@ -252,41 +264,32 @@ def solve_trim_point(loads, grids, mu, theta_nac, x0, tol=1e-6):
     """
     theta0_g, V_g, shaft_g = grids
     speed = mu * R * OMEGA
+
+    #Normally useless code
     if speed > np.max(V_g) + 1e-9 or speed < np.min(V_g) - 1e-9:
         return {"status": OUTSIDE, "x": None, "res": np.inf}
 
     lo = np.array([-np.inf, np.deg2rad(np.min(theta0_g)), -np.pi / 2])
     hi = np.array([np.inf, np.deg2rad(np.max(theta0_g)), np.pi / 2])
 
-    starts = [np.clip(np.asarray(x0, float), lo, hi)]
-    # regime-dependent fallback if the continuation guess fails
-    if theta_nac > np.pi / 4:
-        starts.append(np.array([-0.01, 0.08, -0.02]))   # helicopter-like
+    start = np.clip(np.asarray(x0, float), lo, hi)
+
+    try:
+        sol = scipy.optimize.least_squares(
+            trim_residual, start, bounds=(lo, hi),
+            args=(loads, theta_nac, mu),
+            xtol=1e-12, ftol=1e-12, gtol=1e-12, max_nfev=1000)
+    except Exception:
+        return {"status": NO_SOL, "x": None, "res": np.inf}
+    r = np.linalg.norm(sol.fun)
+    if r < tol:
+        status = TRIMMED if de_min <= sol.x[0] <= de_max else DE_LIMIT
+        return {"status": status, "x": sol.x, "res": r}
     else:
-        starts.append(np.array([-0.05, 0.40, 0.10]))    # airplane-like
-
-    best = None
-    for start in starts:
-        try:
-            sol = scipy.optimize.least_squares(
-                trim_residual, start, bounds=(lo, hi),
-                args=(loads, theta_nac, mu),
-                xtol=1e-12, ftol=1e-12, gtol=1e-12)
-        except Exception:
-            continue    # trial step left the table domain (shaft angle)
-        r = np.linalg.norm(sol.fun)
-        if r < tol:
-            status = TRIMMED if de_min <= sol.x[0] <= de_max else DE_LIMIT
-            return {"status": status, "x": sol.x, "res": r}
-        if best is None or r < best["res"]:
-            best = {"status": None, "x": sol.x, "res": r}
-
-    if best is not None:
-        x = best["x"]
+        x = sol.x
         at_edge = (x[1] <= lo[1] + 1e-6) or (x[1] >= hi[1] - 1e-6)
-        best["status"] = TH0_EDGE if at_edge else NO_SOL
-        return best
-    return {"status": NO_SOL, "x": None, "res": np.inf}
+        return {"status": TH0_EDGE if at_edge else NO_SOL, "x": sol.x, "res": r}
+
 
 
 def trim_power_ratio(loads, x, theta_nac, mu):
@@ -304,17 +307,19 @@ def solve_general_trim(n_mu=26, n_nac=19):
     theta0_g, V_g, shaft_g, loads = load_hub_loads()
     grids = (theta0_g, V_g, shaft_g)
     mu_grid = np.linspace(mu_min, mu_max, n_mu)
-    nac_grid = np.linspace(thnac_min, thnac_max, n_nac)
+    thnac_grid = np.linspace(thnac_min, thnac_max, n_nac) #rads
 
     keys = ("delta_e", "theta_0", "alpha", "theta_1s", "power_ratio")
     res = {k: np.full((n_mu, n_nac), np.nan) for k in keys}
     status = np.full((n_mu, n_nac), -1, dtype=int)
 
-    for i, mu in enumerate(mu_grid):
+    for i, mu in enumerate(tqdm(mu_grid)):
         # continuation: walk nacelle 90 deg -> 0 within each mu row
         for j in range(n_nac - 1, -1, -1):
-            tnac = nac_grid[j]
+            tnac = thnac_grid[j]
             guess = None
+
+            # Find good intial guess
             for ii, jj in ((i, j + 1), (i - 1, j), (i - 1, j + 1)):
                 if 0 <= ii < n_mu and 0 <= jj < n_nac \
                         and np.isfinite(res["theta_0"][ii, jj]):
@@ -336,8 +341,116 @@ def solve_general_trim(n_mu=26, n_nac=19):
                 res["theta_1s"][i, j] = theta_1s(x[0], mu * R * OMEGA)
                 if sol["status"] == TRIMMED:
                     res["power_ratio"][i, j] = trim_power_ratio(loads, x, tnac, mu)
-    return mu_grid, nac_grid, res, status
+    return mu_grid, thnac_grid, res, status
 
+
+def solve_trim_p2(speed):
+    theta0_g, V_g, shaft_g, loads = load_hub_loads()
+    grids = (theta0_g, V_g, shaft_g)
+
+    theta_nac = p2_theta_nac(speed)
+    mu = speed / (R * OMEGA)
+    guess = (np.array([-0.01, 0.08, -0.02]) if theta_nac > np.pi / 4
+                 else np.array([-0.05, 0.40, 0.10]))
+
+    sol = solve_trim_point(loads, grids, mu, theta_nac, guess)
+    guess = np.array(sol["x"])          # continuation
+    sol["speed"] = speed
+    sol["mu"] = mu
+    sol["theta_nac"] = theta_nac
+    return sol
+
+def airframe_loads(alpha, speed, delta_e, theta_nac):
+    # AI readapted dynamics_eq
+    qbar = 0.5 * rho * speed ** 2
+    at = alpha - (eps0 + deps_dal * alpha) + delta_e   # tail AoA, Eq. 2
+    an = alpha + theta_nac                             # nacelle angle to freestream
+
+    L_wb = qbar * S  * lift_coefficient(alpha, "wing")
+    D_wb = qbar * S  * drag_coeff(alpha, "wing")
+    L_t  = qbar * St * lift_coefficient(at, "tail")
+    D_t  = qbar * St * drag_coeff(at, "tail")
+    D_n  = 2 * qbar * Sn * drag_coeff(an, "nacelle")   # both nacelles
+
+    cg   = total_cg(theta_nac)                         # (x aft, z up), from datum
+    r_wb = np.array([lwb, 0.0]) - cg
+    r_t  = np.array([lt,  0.0]) - cg
+    r_n  = nacelle_cg(theta_nac) - cg
+
+    ca, sa = np.cos(alpha), np.sin(alpha)
+    X = -ca * (D_wb + D_t + D_n) + sa * (L_wb + L_t)   # body x, forward
+    Z = -sa * (D_wb + D_t + D_n) - ca * (L_wb + L_t)   # body z, down
+
+    # nose-up moment about the total CG: M = rz*Fx - rx*Fz in (x aft, z up)
+    M = (r_wb[1] * D_wb - r_wb[0] * L_wb) \
+      + (r_t[1]  * D_t  - r_t[0]  * L_t) \
+      + (r_n[1]  * D_n) \
+      + qbar * S * c * Cm00
+
+    return np.array([X, Z, M]) / (qbar * S * np.array([1.0, 1.0, c]))
+
+
+def airframe_derivatives(sol, h=1e-5):
+    assert sol["x"] is not None, "trim point not converged"
+    de0, alpha0 = sol["x"][0], sol["x"][2]
+    tnac, V0    = sol["theta_nac"], sol["speed"]
+
+    C   = lambda a, V: airframe_loads(a, V, de0, tnac)
+    C0  = C(alpha0, V0)                                  # (CX0, CZ0, Cm0), airframe
+    C_a = (C(alpha0 + h, V0) - C0) / h                   # d/dalpha  -> w row
+    C_v = (C(alpha0, V0 * (1 + h)) - C0) / (V0 * h)      # dC/dV, coefficient channel
+    C_u = V0 * C_v                                       # per unit dV/V0, ~0 here
+
+    tw  = 0.5 * rho * V0 * S
+    fac = np.array([tw, tw, tw * c])
+
+    return {
+        "CX0": C0[0], "CZ0": C0[1], "Cm0": C0[2],
+        "Cx_u": C_u[0], "Cz_u": C_u[1], "Cm_u": C_u[2],   # ~machine zero
+        "Cx_a": C_a[0], "Cz_a": C_a[1], "Cm_a": C_a[2],
+        "X_u": 2 * fac[0] * C0[0] + fac[0] * C_u[0],      # 2*CX0_af + coeff channel
+        "Z_u": 2 * fac[1] * C0[1] + fac[1] * C_u[1],
+        "M_u": 2 * fac[2] * C0[2] + fac[2] * C_u[2],      # ~0: trim moment is zero
+        "X_w": fac[0] * C_a[0],
+        "Z_w": fac[1] * C_a[1],
+        "M_w": fac[2] * C_a[2],
+        "X_q": 0.0, "Z_q": 0.0, "M_q": 0.0,               # no q or w-dot in Eqs. (1)-(4)
+        "Z_wd": 0.0, "M_wd": 0.0,
+    }
+
+def build_A(Xu, Xw, Zu, Zw, Zq, Zwd, Mu, Mw, Mq, Mwd,
+            m, Iyy, u0, th0, g=9.81):
+    #From the Formulaire
+    d   = m - Zwd                    # recurring denominator
+    zq  = Zq + m*u0                  # recurring combo, row 2 and row 3
+    gth = m*g*np.sin(th0)            # recurring gravity term
+
+    A = np.array([
+        [Xu/m,          Xw/m,          0.0,                     -g*np.cos(th0)],
+        [Zu/d,          Zw/d,          zq/d,                    -gth/d],
+        [(Mu + Zu*Mwd/d)/Iyy,
+         (Mw + Zw*Mwd/d)/Iyy,
+         (Mq + zq*Mwd/d)/Iyy,
+         -gth*Mwd/(d*Iyy)],
+        [0.0,           0.0,           1.0,                      0.0]
+    ])
+    return A
+
+def rotorless_A(speed):
+    sol = solve_trim_p2(speed)
+    der = airframe_derivatives(sol)
+    if p2_theta_nac(speed) > 45:
+        return build_A(der["X_u"], der["X_w"], der["Z_u"], der["Z_w"], der["Z_q"], der["Z_wd"], der["M_u"], der["M_w"], der["M_q"], der["M_wd"], Mtot, Iyyh, speed, sol["x"][2])
+    else :
+        return build_A(der["X_u"], der["X_w"], der["Z_u"], der["Z_w"], der["Z_q"], der["Z_wd"], der["M_u"], der["M_w"], der["M_q"], der["M_wd"], Mtot, Iyya, speed, sol["x"][2])
+
+def find_rotorless_eigen_values(speeds):
+    #Forward flight => Alpha == Theta
+    eig = []
+    for speed in speeds:
+        A = rotorless_A(speed)
+        eig.append(np.linalg.eigvals(A))
+    return np.array(eig)
 
 def print_trim_summary(status):
     print("trim sweep summary (cells per failure class):")
@@ -421,6 +534,64 @@ def plot_power(mu_grid, nac_grid, res, status):
     fig.tight_layout()
     return fig
 
+#To find where the ripples come from
+def plot_hub_load(col, fixed="theta0", at=10.0):
+    """Plot one hub-load table as a 2D map over the two remaining axes.
+
+    col: "CHx", "CT" or "CQ"
+    fixed: which axis to hold constant: "theta0", "V" or "shaft"
+    at: value of the fixed axis (nearest grid point is used)
+    """
+    data = np.loadtxt(DATA_FILE, delimiter=",", skiprows=1)
+    theta0 = np.unique(data[:, 0])
+    V = np.unique(data[:, 1])
+    shaft = np.unique(data[:, 2])
+    order = np.lexsort((data[:, 2], data[:, 1], data[:, 0]))
+    grid = data[order, {"CHx": 3, "CT": 4, "CQ": 5}[col]].reshape(len(theta0), len(V), len(shaft))
+
+    if fixed == "theta0":
+        i = int(np.argmin(np.abs(theta0 - at)))
+        Z, x, y = grid[i], V, shaft
+        xl, yl, title = "V [m/s]", "shaft [deg]", f"theta0 = {theta0[i]:.0f} deg"
+    elif fixed == "V":
+        j = int(np.argmin(np.abs(V - at)))
+        Z, x, y = grid[:, j], theta0, shaft
+        xl, yl, title = "theta0 [deg]", "shaft [deg]", f"V = {V[j]:.0f} m/s"
+    else:
+        k = int(np.argmin(np.abs(shaft - at)))
+        Z, x, y = grid[:, :, k], theta0, V
+        xl, yl, title = "theta0 [deg]", "V [m/s]", f"shaft = {shaft[k]:.0f} deg"
+
+    fig, ax = plt.subplots(figsize=(7, 5))
+    pcm = ax.pcolormesh(x, y, Z.T, shading="nearest", cmap="magma")
+    fig.colorbar(pcm, ax=ax, label=col)
+    ax.set_xlabel(xl)
+    ax.set_ylabel(yl)
+    ax.set_title(f"{col} ({title})")
+    fig.tight_layout()
+    return fig
+
+def plot_trim_hub_load(loads, mu_grid, nac_grid, res, status, which="CQ"):
+    """Hub load (CHx, CT or CQ) evaluated at each trimmed cell."""
+    nac_deg = np.rad2deg(nac_grid)
+    Z = np.full((len(mu_grid), len(nac_grid)), np.nan)
+    for i, mu in enumerate(mu_grid):
+        for j, tnac in enumerate(nac_grid):
+            if status[i, j] != TRIMMED:
+                continue
+            x = [res["delta_e"][i, j], res["theta_0"][i, j], res["alpha"][i, j]]
+            speed = mu * R * OMEGA
+            query = [np.rad2deg(x[1]), speed, np.rad2deg(x[2] + tnac)]
+            Z[i, j] = loads[which](query)[0]
+    fig, ax = plt.subplots(figsize=(7, 5))
+    pcm = ax.pcolormesh(mu_grid, nac_deg, Z.T, shading="nearest", cmap="magma")
+    fig.colorbar(pcm, ax=ax, label=which + " at trim")
+    ax.set_xlabel(r"$\mu$")
+    ax.set_ylabel(r"$\theta_{\mathrm{nac}}$ [deg]")
+    ax.set_title(which + " along the trim solutions")
+    fig.tight_layout()
+    return fig
+
 def load_hub_loads(path=DATA_FILE):
     """Load tabulated hub loads and return per-load interpolators.
 
@@ -496,7 +667,6 @@ def total_cg(tnac):
     return (Mfus * FUS_CG + 2 * Mnac * nacelle_cg(tnac)) / Mtot
 
 
-# crude placeholder outline: replace with your own drawing to taste
 FUSELAGE = np.array([
     [-2.9,  0.1],   # nose tip
     [-1.0,  1.0],
@@ -559,7 +729,7 @@ def main() -> None:
     # fig2.savefig("cd_polars.png", dpi=150)
 
     # usage
-    # theta0_grid, V_grid, shaft_grid, loads = load_hub_loads()
+    theta0_grid, V_grid, shaft_grid, loads = load_hub_loads()
     # CT = loads["CT"]
     # print(CT([10.0, 40.0, 60.0]))   # theta0 = 10 deg, V = 40 m/s, shaft = 60 deg
 
@@ -567,9 +737,13 @@ def main() -> None:
     # print(sol_angle)
     # fig = draw((0, 45, 90, 90 - sol_angle))
     # plt.show()
-    mu_grid, nac_grid, res, status = solve_general_trim()
-    print_trim_summary(status)
-    fig_trim = plot_trim(mu_grid, nac_grid, res, status)
-    fig_status = plot_status(mu_grid, nac_grid, status)
-    fig_power = plot_power(mu_grid, nac_grid, res, status)
-    plt.show()
+    # mu_grid, nac_grid, res, status = solve_general_trim(n_mu=90, n_nac=90)
+    # print_trim_summary(status)
+    # fig_trim = plot_trim(mu_grid, nac_grid, res, status)
+    # fig_status = plot_status(mu_grid, nac_grid, status)
+    # fig_power = plot_power(mu_grid, nac_grid, res, status)
+    # fig_cq = plot_trim_hub_load(loads, mu_grid, nac_grid, res, status, "CQ")
+    speeds = [95]
+    print(find_rotorless_eigen_values(speeds))
+    speeds = np.linspace(5.0, 95.0, 100)
+    # plt.show()
