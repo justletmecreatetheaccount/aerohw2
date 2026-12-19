@@ -354,7 +354,6 @@ def solve_trim_p2(speed):
                  else np.array([-0.05, 0.40, 0.10]))
 
     sol = solve_trim_point(loads, grids, mu, theta_nac, guess)
-    guess = np.array(sol["x"])          # continuation
     sol["speed"] = speed
     sol["mu"] = mu
     sol["theta_nac"] = theta_nac
@@ -439,10 +438,9 @@ def build_A(Xu, Xw, Zu, Zw, Zq, Zwd, Mu, Mw, Mq, Mwd,
 def rotorless_A(speed):
     sol = solve_trim_p2(speed)
     der = airframe_derivatives(sol)
-    if p2_theta_nac(speed) > 45:
-        return build_A(der["X_u"], der["X_w"], der["Z_u"], der["Z_w"], der["Z_q"], der["Z_wd"], der["M_u"], der["M_w"], der["M_q"], der["M_wd"], Mtot, Iyyh, speed, sol["x"][2])
-    else :
-        return build_A(der["X_u"], der["X_w"], der["Z_u"], der["Z_w"], der["Z_q"], der["Z_wd"], der["M_u"], der["M_w"], der["M_q"], der["M_wd"], Mtot, Iyya, speed, sol["x"][2])
+    theta_nac = p2_theta_nac(speed)
+    Iyy = Iyya + (Iyyh - Iyya) * 2 * theta_nac / np.pi
+    return build_A(der["X_u"], der["X_w"], der["Z_u"], der["Z_w"], der["Z_q"], der["Z_wd"], der["M_u"], der["M_w"], der["M_q"], der["M_wd"], Mtot, Iyy, speed, sol["x"][2])
 
 def find_rotorless_eigen_values(speeds):
     #Forward flight => Alpha == Theta
