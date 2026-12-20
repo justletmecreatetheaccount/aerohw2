@@ -198,6 +198,7 @@ def dynamics_eq(inputs, loads):
         inputs: [delta_e, theta_0, theta_nac, alpha, mu]
                  0      , 1      , 2        , 3    , 4
     """
+    # X IS FWD Z IS DOWN
     CT = loads["CT"]
     CHx = loads["CHx"]
     speed = inputs[4] * R * OMEGA
@@ -208,34 +209,37 @@ def dynamics_eq(inputs, loads):
     theta_s = theta_1s(inputs[0], speed)
     alpha_tail = inputs[3] - (eps0 + deps_dal * inputs[3]) + inputs[0]
 
-    datum_pos_x = - (lcg * Mfus + (lnac - np.cos(inputs[2]) * l2) * (2 * Mnac)) / Mtot
-    datum_pos_y = - (zc * Mfus + np.sin(inputs[2]) * l2 * (2 * Mnac)) / Mtot
-    datum_pos = rotate_2d(np.array([datum_pos_x, datum_pos_y]), -inputs[3]) # should be pointing towards the front I think
+    datum_pos_x = (lcg * Mfus + (lnac - np.cos(inputs[2]) * l2) * (2 * Mnac)) / Mtot # datum in front of cg (Should be positive)
+    datum_pos_y = - (-zc * Mfus - np.sin(inputs[2]) * l2 * (2 * Mnac)) / Mtot # datum above cg (Should be negative)
+    # vector from the cg to datum, x forward, z down
+    datum_pos = rotate_2d(np.array([datum_pos_x, datum_pos_y]), -inputs[3]) # Rotate nose CW
 
-    aligned_ref_vec = rotate_2d(np.array([1, 0]), -inputs[3]) # rearward
-    aligned_hub_vec = rotate_2d(np.array([-1, 0]), -inputs[3] - inputs[2]) # should be pointing towards the front
-    perpendicular_ref_vec = rotate_2d(aligned_ref_vec, np.pi/2)
-    perpendicular_hub_vec = rotate_2d(aligned_hub_vec, -np.pi/2)
+    aligned_ref_vec = rotate_2d(np.array([1, 0]), -inputs[3]) # FWD UP
+    aligned_hub_vec = rotate_2d(np.array([1, 0]), -inputs[3] - inputs[2]) # FWD UP
+    perpendicular_ref_vec = rotate_2d(aligned_ref_vec, -np.pi/2) #BWD UP
+    perpendicular_hub_vec = rotate_2d(aligned_hub_vec, -np.pi/2) #BWD UP
 
-    wing_pos = datum_pos + aligned_ref_vec * lwb
-    tail_pos = datum_pos + aligned_ref_vec * lt
-    hub_pos = datum_pos + aligned_ref_vec * lnac + aligned_hub_vec * lhub
-    nac_pos = datum_pos + aligned_ref_vec * lnac + aligned_hub_vec * l2
+    wing_pos = datum_pos - aligned_ref_vec * lwb
+    tail_pos = datum_pos - aligned_ref_vec * lt
+    hub_pos = datum_pos - aligned_ref_vec * lnac + aligned_hub_vec * lhub
+    nac_pos = datum_pos - aligned_ref_vec * lnac + aligned_hub_vec * l2
 
-    Gravity = np.array([0, -1]) * Mtot * 9.81
+    Gravity = np.array([0, 1]) * Mtot * 9.81
     
     Thrust = 2 * aligned_hub_vec * air_force_p * CT([np.rad2deg(inputs[1]), speed, np.rad2deg(inputs[3] + inputs[2])])
     H_x = 2 * perpendicular_hub_vec  * air_force_p * ( CHx([np.rad2deg(inputs[1]), speed, np.rad2deg(inputs[3] + inputs[2])]) + theta_s * CT([np.rad2deg(inputs[1]), speed, np.rad2deg(inputs[3] + inputs[2])]))
-    D_nac = 2 * np.array([1,0]) * air_force_n * drag_coeff(inputs[3] + inputs[2], "nacelle")
+    D_nac = 2 * np.array([-1,0]) * air_force_n * drag_coeff(inputs[3] + inputs[2], "nacelle")
 
     L_wing = perpendicular_ref_vec * air_force * lift_coefficient(inputs[3], "wing")
-    D_wing = np.array([1,0]) * air_force * drag_coeff(inputs[3], "wing")
+    D_wing = np.array([-1,0]) * air_force * drag_coeff(inputs[3], "wing")
 
     L_tail = perpendicular_ref_vec * air_force_t * lift_coefficient(alpha_tail, "tail")
-    D_tail = np.array([1,0]) * air_force_t * drag_coeff(alpha_tail, "tail")
+    D_tail = np.array([-1,0]) * air_force_t * drag_coeff(alpha_tail, "tail")
 
     forces_sum = Thrust + H_x + D_nac + L_wing + D_wing + L_tail + D_tail + Gravity
-    moments_sum = cross2(hub_pos, Thrust) + cross2(hub_pos, H_x) + cross2(nac_pos, D_nac) + cross2(wing_pos, L_wing) + cross2(wing_pos, D_wing) + cross2(tail_pos, L_tail) + cross2( tail_pos, D_tail) + air_force * Cm00 * c
+    # POSITIVE MOMENT => NOSE UP
+    # print(f"MOMENT {-cross2(tail_pos, L_tail)}, FOR {tail_pos} CROSS {L_tail} ALPHA {inputs[3]}")
+    moments_sum = -(cross2(hub_pos, Thrust) + cross2(hub_pos, H_x) + cross2(nac_pos, D_nac) + cross2(wing_pos, L_wing) + cross2(wing_pos, D_wing) + cross2(tail_pos, L_tail) + cross2( tail_pos, D_tail)) + air_force * Cm00 * c
 
     return forces_sum / air_force_p, moments_sum / (air_force_p * c)
 
@@ -269,7 +273,7 @@ def solve_trim_point(loads, grids, mu, theta_nac, x0, tol=1e-6):
     if speed > np.max(V_g) + 1e-9 or speed < np.min(V_g) - 1e-9:
         return {"status": OUTSIDE, "x": None, "res": np.inf}
 
-    lo = np.array([-np.inf, np.deg2rad(np.min(theta0_g)), -np.pi / 2])
+    lo = np.array([-np.inf, np.deg2rad(np.min(theta0_g)), -np.pi/2])
     hi = np.array([np.inf, np.deg2rad(np.max(theta0_g)), np.pi / 2])
 
     start = np.clip(np.asarray(x0, float), lo, hi)
@@ -278,7 +282,7 @@ def solve_trim_point(loads, grids, mu, theta_nac, x0, tol=1e-6):
         sol = scipy.optimize.least_squares(
             trim_residual, start, bounds=(lo, hi),
             args=(loads, theta_nac, mu),
-            xtol=1e-12, ftol=1e-12, gtol=1e-12, max_nfev=1000)
+            xtol=1e-12, ftol=1e-12, gtol=1e-12, max_nfev=2000)
     except Exception:
         return {"status": NO_SOL, "x": None, "res": np.inf}
     r = np.linalg.norm(sol.fun)
@@ -359,93 +363,98 @@ def solve_trim_p2(speed):
     sol["theta_nac"] = theta_nac
     return sol
 
-def airframe_loads(alpha, speed, delta_e, theta_nac, CT, CHx, theta_1s_trim):
-    # AI readapted dynamics_eq WITHOUT THRUST inverted frame
+def airframe_loads(alpha, speed, delta_e, theta_nac):
+    # X IS FWD Z IS DOWN !!! AIRCRAFT FRAME !!!
     qbar = 0.5 * rho * speed ** 2
-    at = alpha - (eps0 + deps_dal * alpha) + delta_e   # tail AoA, Eq. 2
-    an = alpha + theta_nac                             # nacelle angle to freestream
+    air_force = 1/2 * rho * speed ** 2 * S
+    air_force_n = 1/2 * rho * speed ** 2 * Sn
+    air_force_t = 1/2 * rho * speed ** 2 * St
+    alpha_tail = alpha - (eps0 + deps_dal * alpha) + delta_e
 
-    L_wb = qbar * S  * lift_coefficient(alpha, "wing")
-    D_wb = qbar * S  * drag_coeff(alpha, "wing")
-    L_t  = qbar * St * lift_coefficient(at, "tail")
-    D_t  = qbar * St * drag_coeff(at, "tail")
-    D_n  = 2 * qbar * Sn * drag_coeff(an, "nacelle")   # both nacelles
+    datum_pos_x = (lcg * Mfus + (lnac - np.cos(theta_nac) * l2) * (2 * Mnac)) / Mtot # datum in front of cg (Should be positive)
+    datum_pos_y = - (-zc * Mfus - np.sin(theta_nac) * l2 * (2 * Mnac)) / Mtot # datum above cg (Should be negative)
+    # vector from the cg to datum, x forward, z down AIRCRAFT FRAME
+    datum_pos = np.array([datum_pos_x, datum_pos_y])
 
-    cg   = total_cg(theta_nac)                         # (x aft, z up), from datum
-    r_wb = np.array([lwb, 0.0]) - cg
-    r_t  = np.array([lt,  0.0]) - cg
-    r_n  = nacelle_cg(theta_nac) - cg
+    aligned_ref_vec = np.array([1, 0]) # FWD 
+    aligned_hub_vec = rotate_2d(np.array([1, 0]), -theta_nac) # FWD UP
+    perpendicular_ref_vec = rotate_2d(aligned_ref_vec, -np.pi/2) #UP
+    along_drag_vec = rotate_2d(np.array([-1, 0]), alpha)
 
-    ca, sa = np.cos(alpha), np.sin(alpha)
-    X = -ca * (D_wb + D_t + D_n) + sa * (L_wb + L_t)   # body x, forward
-    Z = -sa * (D_wb + D_t + D_n) - ca * (L_wb + L_t)   # body z, down
+    wing_pos = datum_pos - aligned_ref_vec * lwb
+    tail_pos = datum_pos - aligned_ref_vec * lt
+    nac_pos = datum_pos - aligned_ref_vec * lnac + aligned_hub_vec * l2
 
-    # nose-up moment about the total CG: M = rz*Fx - rx*Fz in (x aft, z up)
-    M = (r_wb[1] * D_wb - r_wb[0] * L_wb) \
-      + (r_t[1]  * D_t  - r_t[0]  * L_t) \
-      + (r_n[1]  * D_n) \
-      + qbar * S * c * Cm00
- # ---------------- rotors (both): thrust + hub force ----------------
-    Fp    = rho * PA * (OMEGA * R) ** 2                       # rotor force scale
-    CHx   = CHx + theta_1s_trim * CT    # cyclic term, FROZEN at trim
-    T, Hx = Fp * CT, Fp * CHx                                  # per rotor
+    D_nac = 2 * along_drag_vec * air_force_n * drag_coeff(alpha + theta_nac, "nacelle")
 
-    ct, st = np.cos(theta_nac), np.sin(theta_nac)
-    # body axes (x fwd, z down): shaft s = (cos, -sin), in-plane h = (-sin, -cos)
-    X_r = 2 * ( T * ct - Hx * st)
-    Z_r = 2 * (-T * st - Hx * ct)
-    r_hub = np.array([lnac - lhub * ct, lhub * st]) - cg       # (x aft, z up)
+    L_wing = perpendicular_ref_vec * air_force * lift_coefficient(alpha, "wing")
+    D_wing = along_drag_vec * air_force * drag_coeff(alpha, "wing")
 
-    X += X_r
-    Z += Z_r
-    M += r_hub[1] * (-X_r) - r_hub[0] * (-Z_r)                 # rz*Fx - rx*Fz, (x aft, z up)
+    L_tail = perpendicular_ref_vec * air_force_t * lift_coefficient(alpha_tail, "tail")
+    D_tail = along_drag_vec * air_force_t * drag_coeff(alpha_tail, "tail")
+
+    X = D_nac[0] + L_wing[0] + D_wing[0] + L_tail[0] + D_tail[0]
+    Z = D_nac[1] + L_wing[1] + D_wing[1] + L_tail[1] + D_tail[1]
+    # POSITIVE MOMENT => NOSE UP
+    # print(f"MOMENT {-cross2(tail_pos, L_tail)}, FOR {tail_pos} CROSS {L_tail} ALPHA {inputs[3]}")
+    M = -(cross2(nac_pos, D_nac) + cross2(wing_pos, L_wing) + cross2(wing_pos, D_wing) + cross2(tail_pos, L_tail) + cross2( tail_pos, D_tail)) + air_force * Cm00 * c
 
     return np.array([X, Z, M]) / (qbar * S * np.array([1.0, 1.0, c]))
 
-
-def airframe_derivatives(sol, h=1e-5):
+def airframe_derivatives(sol, h=1e-4):
+    """Stability derivatives at trim, BODY (nose) frame.
+    FD channels are d/du at fixed w and d/dw at fixed u: exactly the
+    perturbations the (du, w) states of build_A describe."""
     assert sol["x"] is not None, "trim point not converged"
     de0, alpha0 = sol["x"][0], sol["x"][2]
     tnac, V0    = sol["theta_nac"], sol["speed"]
+    u0, w0 = V0*np.cos(alpha0), V0*np.sin(alpha0)
 
-    C   = lambda a, V: airframe_loads(a, V, de0, tnac, 0, 0, 0)
-    C0  = C(alpha0, V0)                                  # (CX0, CZ0, Cm0), airframe
-    C_a = (C(alpha0 + h, V0) - C0) / h                   # d/dalpha  -> w row
-    C_v = (C(alpha0, V0 * (1 + h)) - C0) / (V0 * h)      # dC/dV, coefficient channel
-    C_u = V0 * C_v                                       # per unit dV/V0, ~0 here
+    # dimensional body-frame load as a function of the body-frame velocity
+    def L(u, w):
+        a, V = np.arctan2(w, u), np.hypot(u, w)
+        CX, CZ, Cm = airframe_loads(a, V, de0, tnac)
+        qb = 0.5*rho*V*V
+        return np.array([qb*S*CX, qb*S*CZ, qb*S*c*Cm])
 
-    tw  = 0.5 * rho * V0 * S
-    fac = np.array([tw, tw, tw * c])
+    L_u = (L(u0 + h, w0) - L(u0 - h, w0)) / (2*h)   # d/du at fixed w
+    L_w = (L(u0, w0 + h) - L(u0, w0 - h)) / (2*h)   # d/dw at fixed u
+
+    # --- q and alphadot rows: tail terms, CG-referenced arm ---
+    dpx  = (lcg * Mfus + (lnac - np.cos(tnac) * l2) * (2 * Mnac)) / Mtot
+    l_tc = lt - dpx
+    a_t  = (lift_coefficient(alpha0 + h, "tail") - lift_coefficient(alpha0 - h, "tail")) / (2*h)
+    V_H  = l_tc * St / (S * c)
+    q0S  = 0.5 * rho * V0**2 * S
+    Z_q  = q0S * (-2.0 * a_t * V_H)                  * (c / (2*V0))
+    M_q  = q0S * c * (-2.0 * a_t * V_H * (l_tc / c)) * (c / (2*V0))
+    Z_wd = q0S * (-2.0 * a_t * V_H * deps_dal)       * (c / (2*V0**2))
+    M_wd = q0S * c * (-2.0 * a_t * V_H * (l_tc / c) * deps_dal) * (c / (2*V0**2))
 
     return {
-        "CX0": C0[0], "CZ0": C0[1], "Cm0": C0[2],
-        "Cx_u": C_u[0], "Cz_u": C_u[1], "Cm_u": C_u[2],   # ~machine zero
-        "Cx_a": C_a[0], "Cz_a": C_a[1], "Cm_a": C_a[2],
-        "X_u": 2 * fac[0] * C0[0] + fac[0] * C_u[0],      # 2*CX0_af + coeff channel
-        "Z_u": 2 * fac[1] * C0[1] + fac[1] * C_u[1],
-        "M_u": 2 * fac[2] * C0[2] + fac[2] * C_u[2],      # ~0: trim moment is zero
-        "X_w": fac[0] * C_a[0],
-        "Z_w": fac[1] * C_a[1],
-        "M_w": fac[2] * C_a[2],
-        "X_q": 0.0, "Z_q": 0.0, "M_q": 0.0,               # no q or w-dot in Eqs. (1)-(4)
-        "Z_wd": 0.0, "M_wd": 0.0,
+        "X_u": L_u[0], "Z_u": L_u[1], "M_u": L_u[2],   # body frame, dimensional
+        "X_w": L_w[0], "Z_w": L_w[1], "M_w": L_w[2],
+        "X_q": 0.0, "Z_q": Z_q, "M_q": M_q,
+        "X_wd": 0.0, "Z_wd": Z_wd, "M_wd": M_wd,
     }
 
 def build_A(Xu, Xw, Zu, Zw, Zq, Zwd, Mu, Mw, Mq, Mwd,
-            m, Iyy, u0, th0, g=9.81):
-    #From the Formulaire
-    d   = m - Zwd                    # recurring denominator
-    zq  = Zq + m*u0                  # recurring combo, row 2 and row 3
-    gth = m*g*np.sin(th0)            # recurring gravity term
-
+            m, Iyy, u0, w0, th0, g=9.81):
+    """Longitudinal state-space matrix, all body (nose) frame.
+    States (du, w, q, dtheta). Xu..Mwd are true body-frame partials as
+    returned by airframe_derivatives. u0, w0: trim velocity in body axes,
+    th0: trim pitch attitude (level flight: th0 = alpha0)."""
+    d   = m - Zwd
+    zq  = Zq + m*u0
+    gth = m*g*np.sin(th0)
     A = np.array([
-        [Xu/m,          Xw/m,          0.0,                     -g*np.cos(th0)],
-        [Zu/d,          Zw/d,          zq/d,                    -gth/d],
+        [Xu/m,          Xw/m,          -w0,                 -g*np.cos(th0)],
+        [Zu/d,          Zw/d,          zq/d,               -gth/d],
         [(Mu + Zu*Mwd/d)/Iyy,
          (Mw + Zw*Mwd/d)/Iyy,
          (Mq + zq*Mwd/d)/Iyy,
          -gth*Mwd/(d*Iyy)],
-        [0.0,           0.0,           1.0,                      0.0]
+        [0.0,           0.0,           1.0,                 0.0]
     ])
     return A
 
@@ -454,17 +463,19 @@ def rotorless_A(speed):
     der = airframe_derivatives(sol)
     theta_nac = p2_theta_nac(speed)
     Iyy = Iyya + (Iyyh - Iyya) * 2 * theta_nac / np.pi
-    return build_A(der["X_u"], der["X_w"], der["Z_u"], der["Z_w"], der["Z_q"], der["Z_wd"], der["M_u"], der["M_w"], der["M_q"], der["M_wd"], Mtot, Iyy, speed, sol["x"][2])
+    a0 = sol["x"][2]
+    u0, w0 = speed*np.cos(a0), speed*np.sin(a0)
+    return build_A(der["X_u"], der["X_w"], der["Z_u"], der["Z_w"], der["Z_q"], der["Z_wd"],
+                   der["M_u"], der["M_w"], der["M_q"], der["M_wd"],
+                   Mtot, Iyy, u0, w0, a0)   # level flight: th0 = alpha0
 
 def find_rotorless_eigen_values(speeds):
     #Forward flight => Alpha == Theta
     eig = []
     for speed in speeds:
         A = rotorless_A(speed)
-        print(A)
         eig.append(np.linalg.eigvals(A))
     return np.array(eig)
-
 
 def print_trim_summary(status):
     print("trim sweep summary (cells per failure class):")
@@ -743,15 +754,14 @@ def main() -> None:
     # fig2.savefig("cd_polars.png", dpi=150)
 
     # usage
-    theta0_grid, V_grid, shaft_grid, loads = load_hub_loads()
+    # theta0_grid, V_grid, shaft_grid, loads = load_hub_loads()
     # CT = loads["CT"]
     # print(CT([10.0, 40.0, 60.0]))   # theta0 = 10 deg, V = 40 m/s, shaft = 60 deg
 
     # sol_angle = find_trim().root * 180 / np.pi
     # print(sol_angle)
     # fig = draw((0, 45, 90, 90 - sol_angle))
-    # plt.show()
-    # mu_grid, nac_grid, res, status = solve_general_trim(n_mu=90, n_nac=90)
+    # mu_grid, nac_grid, res, status = solve_general_trim(n_mu=180, n_nac=180)
     # print_trim_summary(status)
     # fig_trim = plot_trim(mu_grid, nac_grid, res, status)
     # fig_status = plot_status(mu_grid, nac_grid, status)
@@ -759,5 +769,19 @@ def main() -> None:
     # fig_cq = plot_trim_hub_load(loads, mu_grid, nac_grid, res, status, "CQ")
     speeds = [95]
     print(find_rotorless_eigen_values(speeds))
-    speeds = np.linspace(5.0, 95.0, 100)
+    print(np.linalg.eigvals([
+        [-2.18618276e-02, 4.53202362e-02, 0.00000000e+0, -9.81000000e+00],
+        [-1.84855632e-0, -7.69788897e-01, 9.37295740e+01, 0.00000000e+00],
+        [-1.11472048e-0, -3.51281950e-0, -3.28550618e+00, 0.00000000e+00],
+        [0.00000000e+00, 0.00000000e+00, 1.00000000e+00, 0.00000000e+00]]
+    ))
+    # # 
+    # speeds = np.linspace(5.0, 95.0, 100)
+    # _, _, _, loads = load_hub_loads()
+    # for V in (5.0, 35.0, 60.0, 95.0):          # run this first
+    #     check_trim_consistency(solve_trim_p2(V), loads)
+
+    # speeds, eigs, sols = find_full_eigen_values(np.linspace(5.0, 95.0, 91))
+    # fig1 = plot_root_locus(speeds, eigs)
+    # fig2 = plot_mode_properties(speeds, eigs)
     # plt.show()
