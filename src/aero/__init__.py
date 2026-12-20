@@ -555,7 +555,7 @@ def aircraft_derivatives(sol, h=1e-4):
 
     # --- q and alphadot rows: tail terms, CG-referenced arm ---
     dpx  = (lcg * Mfus + (lnac - np.cos(tnac) * l2) * (2 * Mnac)) / Mtot
-    Thrust = 2 * rho * PA * (OMEGA * R) ** 2 * CT([np.rad2deg(th0), V0, np.rad2deg(alpha0 + tnac)])
+    Thrust = 2 * rho * PA * (OMEGA * R) ** 2 * CT([np.rad2deg(th0), V0, np.rad2deg(alpha0 + tnac)])[0]
     l_tc = lt - dpx
     a_t  = (lift_coefficient(alpha0 + h, "tail") - lift_coefficient(alpha0 - h, "tail")) / (2*h)
     V_H  = l_tc * St / (S * c)
@@ -592,6 +592,148 @@ def find_full_eigen_values(speeds):
         A = full_A(speed)
         eig.append(np.linalg.eigvals(A))
     return np.array(eig)
+
+
+## CONTROL DERIVATIVES, B MATRIX AND STEP RESPONSES
+## States (du, w, q, dtheta), controls (delta_e, theta_0, theta_nac), all radians.
+
+def control_derivatives(sol, h_de=1e-4, h_t0=1e-4, h_tn=1e-5):
+    """Dimensional control derivatives of the FULL aircraft at trim, body
+    frame, FD on the same load model as the trim (aircraft_loads).
+
+    delta_e   -> tail lift AND rotor cyclic (theta_1s mixing law),
+    theta_0   -> rotor thrust (hub-load tables),
+    theta_nac -> thrust tilt + nacelle drag + hub/nacelle arms + CG shift."""
+    de0, th00, a0 = sol["x"][0], sol["x"][1], sol["x"][2]
+    tnac, V0 = sol["theta_nac"], sol["speed"]
+    theta0_g, _, _, loads = load_hub_loads()
+    CT, CHx = loads["CT"], loads["CHx"]
+    qb = 0.5 * rho * V0**2
+
+    def dim(de, th0, tn):
+        # states frozen at trim; controls passed explicitly
+        CX, CZ, Cm = aircraft_loads(a0, V0, de, tn, th0,
+                                    theta_1s(de, V0), CT, CHx)
+        return np.array([qb*S*CX, qb*S*CZ, qb*S*c*Cm])
+
+    # delta_e (no table constraints)
+    Lde = (dim(de0 + h_de, th00, tnac) - dim(de0 - h_de, th00, tnac)) / (2*h_de)
+
+    # theta_0: keep FD inside the hub-load table (one-sided at an edge)
+    t0_min, t0_max = np.deg2rad(np.min(theta0_g)), np.deg2rad(np.max(theta0_g))
+    if t0_min < th00 - h_t0 and th00 + h_t0 < t0_max:
+        Lt0 = (dim(de0, th00 + h_t0, tnac) - dim(de0, th00 - h_t0, tnac)) / (2*h_t0)
+    elif th00 + 2*h_t0 < t0_max:
+        Lt0 = (dim(de0, th00 + 2*h_t0, tnac) - dim(de0, th00, tnac)) / (2*h_t0)
+    else:
+        Lt0 = (dim(de0, th00, tnac) - dim(de0, th00 - 2*h_t0, tnac)) / (2*h_t0)
+
+    # theta_nac (pure geometry/tables, no bounds)
+    Ltn = (dim(de0, th00, tnac + h_tn) - dim(de0, th00, tnac - h_tn)) / (2*h_tn)
+
+    return {
+        "X_de": Lde[0], "Z_de": Lde[1], "M_de": Lde[2],
+        "X_t0": Lt0[0], "Z_t0": Lt0[1], "M_t0": Lt0[2],
+        "X_tn": Ltn[0], "Z_tn": Ltn[1], "M_tn": Ltn[2],
+    }
+
+
+def build_B(Xde, Zde, Mde, Xt0, Zt0, Mt0, Xtn, Ztn, Mtn,
+            Zwd, Mwd, m, Iyy):
+    """Control matrix consistent with build_A's state equations.
+    Rows: (du_dot, w_dot, q_dot, dtheta_dot), cols: (delta_e, theta_0, theta_nac)."""
+    d = m - Zwd
+    return np.array([
+        [Xde/m,                Xt0/m,                Xtn/m],
+        [Zde/d,                Zt0/d,                Ztn/d],
+        [(Mde + Mwd*Zde/d)/Iyy, (Mt0 + Mwd*Zt0/d)/Iyy, (Mtn + Mwd*Ztn/d)/Iyy],
+        [0.0,                  0.0,                  0.0],
+    ])
+
+
+def state_matrices(speed, sol=None):
+    """Trim + (A, B) at one flight speed. A is identical to full_A(speed)."""
+    sol = solve_trim_p2(speed) if sol is None else sol
+    der = aircraft_derivatives(sol)
+    cder = control_derivatives(sol)
+    tnac = sol["theta_nac"]
+    Iyy = Iyya + (Iyyh - Iyya) * 2 * tnac / np.pi
+    a0 = sol["x"][2]
+    u0, w0 = sol["speed"]*np.cos(a0), sol["speed"]*np.sin(a0)
+    A = build_A(der["X_u"], der["X_w"], der["X_q"],
+                der["Z_u"], der["Z_w"], der["Z_q"], der["Z_wd"],
+                der["M_u"], der["M_w"], der["M_q"], der["M_wd"],
+                Mtot, Iyy, u0, w0, a0)
+    B = build_B(cder["X_de"], cder["Z_de"], cder["M_de"],
+                cder["X_t0"], cder["Z_t0"], cder["M_t0"],
+                cder["X_tn"], cder["Z_tn"], cder["M_tn"],
+                der["Z_wd"], der["M_wd"], Mtot, Iyy)
+    return sol, A, B
+
+
+def full_B(speed, sol=None):
+    """Just the B matrix (matches full_A's states)."""
+    return state_matrices(speed, sol)[2]
+
+
+def output_matrix(sol):
+    """C: states (du, w, q, dtheta) -> outputs (du, alpha, q, theta, gamma).
+    dalpha = (u0*dw - w0*du)/V0^2 from alpha = atan2(w, u); gamma = theta - alpha."""
+    a0 = sol["x"][2]
+    V0 = sol["speed"]
+    u0, w0 = V0*np.cos(a0), V0*np.sin(a0)
+    dalpha_du, dalpha_dw = -w0/V0**2, u0/V0**2
+    return np.array([
+        [1.0,         0.0,        0.0, 0.0],
+        [dalpha_du, dalpha_dw,    0.0, 0.0],
+        [0.0,         0.0,        1.0, 0.0],
+        [0.0,         0.0,        0.0, 1.0],
+        [-dalpha_du, -dalpha_dw,  0.0, 1.0],
+    ])
+
+def step_response(speed, control, amplitude, T=60.0, n=3000, sol=None):
+    """Linear response to a step of `amplitude` [rad] in `control`
+    ('delta_e' | 'theta_0' | 'theta_nac') applied at t = 0.
+    Returns (t, Y): Y columns (du [m/s], alpha [rad], q [rad/s],
+    theta [rad], gamma [rad])."""
+    import scipy.signal
+    sol, A, B = state_matrices(speed, sol)
+    col = {"delta_e": 0, "theta_0": 1, "theta_nac": 2}[control]
+    b = (B[:, col] * amplitude).reshape(4, 1)
+    C = output_matrix(sol)
+    D = np.zeros((C.shape[0], 1))
+    t = np.linspace(0.0, T, n)
+    _, Y, _ = scipy.signal.lsim((A, b, C, D), np.ones((n, 1)), t)
+    return t, Y
+
+
+def plot_step(speed, control, amplitude=np.radians(1.0), T=60.0, n=3000, sol=None):
+    """Step response in all five outputs (du, alpha, q, theta, gamma)."""
+    t, Y = step_response(speed, control, amplitude, T, n, sol)
+    panels = ((0, r"$\Delta u$ [m/s]", 1.0),
+              (1, r"$\alpha$ [deg]", 180/np.pi),
+              (2, r"$q$ [deg/s]", 180/np.pi),
+              (3, r"$\theta$ [deg]", 180/np.pi),
+              (4, r"$\gamma$ [deg]", 180/np.pi))
+    fig, axes = plt.subplots(5, 1, figsize=(8, 9), sharex=True)
+    for ax, (i, label, scale) in zip(axes, panels):
+        ax.plot(t, Y[:, i]*scale)
+        ax.axhline(0.0, color="0.6", lw=0.8)
+        ax.set_ylabel(label)
+        ax.grid(True, alpha=0.3)
+    axes[-1].set_xlabel("t [s]")
+    ctrl = {"delta_e": r"$\delta_e$", "theta_0": r"$\theta_0$",
+            "theta_nac": r"$\theta_{\mathrm{nac}}$"}[control]
+    fig.suptitle(f"step in {ctrl} = {np.degrees(amplitude):.1f} deg, V = {speed:.0f} m/s")
+    fig.tight_layout()
+    return fig
+
+
+def plot_all_steps(speed, amplitude=np.radians(1.0), T=60.0, n=3000):
+    """The three required step plots at one flight condition."""
+    sol = solve_trim_p2(speed)
+    return {c: plot_step(speed, c, amplitude, T, n, sol=sol)
+            for c in ("delta_e", "theta_0", "theta_nac")}
 
 def print_trim_summary(status):
     print("trim sweep summary (cells per failure class):")
@@ -860,6 +1002,94 @@ def draw(angles_deg=(0, 45, 90)):
     ax.grid(True, alpha=0.3)
     return fig
 
+def split_modes(lams):
+    """Split eigenvalues into oscillatory pairs (sigma, omega) and real roots.
+    Pairs sorted by ascending frequency: first = phugoid-like, second = short-period-like."""
+    lams = np.asarray(lams, dtype=complex)
+    lams = lams[np.isfinite(lams.real)]
+    used = np.zeros(lams.size, dtype=bool)
+    pairs, reals = [], []
+    for i, lam in enumerate(lams):
+        if used[i]:
+            continue
+        used[i] = True
+        if abs(lam.imag) > 1e-9:
+            cand = np.where(~used)[0]
+            j = int(cand[np.argmin(np.abs(lams[cand] - np.conj(lam)))])
+            used[j] = True
+            pairs.append((lam.real, abs(lam.imag)))
+        else:
+            reals.append(lam.real)
+    pairs.sort(key=lambda p: p[1])   # ascending frequency
+    reals.sort()
+    return pairs, reals
+
+def mode_eigs(speeds):
+    """Eigenvalues of full A over speeds. Rows are NaN where trim fails."""
+    eigs = np.full((len(speeds), 4), np.nan, dtype=complex)
+    for i, s in enumerate(speeds):
+        try:
+            eigs[i] = np.linalg.eigvals(full_A(s))
+        except Exception:
+            pass
+    return eigs
+
+def plot_modes(speeds):
+    """Q5 P2: eigenvalue locus + (T, T_1/2) vs mu."""
+    speeds = np.asarray(speeds, dtype=float)
+    mu = speeds / (R * OMEGA)
+    eigs = mode_eigs(speeds)
+    n = len(speeds)
+
+    T     = np.full((n, 2), np.nan)   # oscillatory periods
+    Thalf = np.full((n, 2), np.nan)   # oscillatory half-lives
+    Thalfr = np.full((n, 2), np.nan)  # real-root half-lives
+    for i, lams in enumerate(eigs):
+        pairs, reals = split_modes(lams)
+        for k, (sig, w) in enumerate(pairs[:2]):
+            T[i, k]     = 2 * np.pi / w
+            Thalf[i, k] = np.log(2) / abs(sig)
+        for k, lam in enumerate(reals[:2]):
+            if lam < 0:
+                Thalfr[i, k] = np.log(2) / abs(lam)
+
+    fig = plt.figure(figsize=(12, 5))
+    gs = fig.add_gridspec(2, 2, width_ratios=(1.2, 1))
+
+    # root locus, colored by mu
+    ax = fig.add_subplot(gs[:, 0])
+    flat = eigs.ravel()
+    mu_flat = np.repeat(mu, eigs.shape[1])
+    sc = ax.scatter(flat.real, flat.imag, c=mu_flat, cmap="viridis", s=12)
+    fig.colorbar(sc, ax=ax, label=r"$\mu$")
+    ax.axhline(0, color="k", lw=0.5)
+    ax.axvline(0, color="k", lw=0.5)
+    ax.set_xlabel(r"$\mathrm{Re}(\lambda)$ [1/s]")
+    ax.set_ylabel(r"$\mathrm{Im}(\lambda)$ [1/s]")
+    ax.set_title("root locus along the transition")
+    ax.grid(True, alpha=0.3)
+
+    labels = ("low-frequency mode", "high-frequency mode")
+    ax = fig.add_subplot(gs[0, 1])
+    for k in range(2):
+        ax.plot(mu, T[:, k], label=labels[k])
+    ax.set_ylabel(r"$T = 2\pi/|\omega|$ [s]")
+    ax.set_title("period")
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
+    ax = fig.add_subplot(gs[1, 1])
+    for k in range(2):
+        ax.plot(mu, Thalf[:, k], label=labels[k])
+        ax.plot(mu, Thalfr[:, k], "--", color=f"C{k}", alpha=0.6)
+    ax.set_ylabel(r"$T_{1/2} = \ln 2 / |\sigma|$ [s]")
+    ax.set_xlabel(r"$\mu$")
+    ax.set_title("half-life (dashed = real roots)")
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    return fig
 
 def main() -> None:
     print("Hello from aero!")
@@ -892,7 +1122,18 @@ def main() -> None:
     #     [0.00000000e+00, 0.00000000e+00, 1.00000000e+00, 0.00000000e+00]]
     # ))
     # 
-    speeds = np.linspace(5, 95, 100)
-    
-
-    # plt.show()
+    # speeds = np.linspace(5, 95, 100)
+    # fig = plot_modes(speeds)    
+    figs = plot_all_steps(speed=95.0, amplitude=np.radians(1.0), T=60.0)
+    figs["delta_e"].savefig("step_de_95.png", dpi=150)
+    figs["theta_0"].savefig("step_t0_95.png", dpi=150)
+    figs["theta_nac"].savefig("step_tnac_95.png", dpi=150)
+    figs = plot_all_steps(speed=60.0, amplitude=np.radians(1.0), T=60.0)
+    figs["delta_e"].savefig("step_de_60.png", dpi=150)
+    figs["theta_0"].savefig("step_t0_60.png", dpi=150)
+    figs["theta_nac"].savefig("step_tnac_60.png", dpi=150)
+    figs = plot_all_steps(speed=5.0, amplitude=np.radians(1.0), T=10.0)
+    figs["delta_e"].savefig("step_de_5.png", dpi=150)
+    figs["theta_0"].savefig("step_t0_5.png", dpi=150)
+    figs["theta_nac"].savefig("step_tnac_5.png", dpi=150)
+    plt.show()
